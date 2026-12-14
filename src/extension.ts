@@ -18,11 +18,12 @@ import { createAuditCommands } from "./audit/commands.js";
 import { looksBinaryFile } from "./branch/binary-file.js";
 import { createBranchView } from "./branch/branch-view.js";
 import { branchRowInput } from "./branch/context-row.js";
+import { createDeclaredServices, openDeployCheck } from "./branch/deploy-check-commands.js";
 import { isFileDirty } from "./branch/dirty.js";
 import { createHandledStore, type HandledMarks, markOf, prKeyOf } from "./branch/handled.js";
 import { createBuildNotifier } from "./branch/notify.js";
 import { createStepPresenter, registerBranchHover } from "./branch/real-branch.js";
-import { chooseRemote, parseRemote } from "./branch/remote.js";
+import { chooseRemote, type ForgeRepo, parseRemote } from "./branch/remote.js";
 import { createReviewCommands } from "./branch/review-commands.js";
 import { safeExternalUrl } from "./branch/safety.js";
 import { markSource, newerShown, threadToMark } from "./branch/shown.js";
@@ -150,6 +151,10 @@ import {
 import { createSearchHistory } from "./search-history.js";
 import { renderSearchPreview } from "./search-preview.js";
 import { describeFilters, parseSearchQuery, toSearchParams, withToken } from "./search-query.js";
+import { createCatalogCache } from "./services/catalog-cache.js";
+import { createDeployCheckCache } from "./services/deploy-check.js";
+import { ownerSummary } from "./services/owners.js";
+import { repoUrn, servicesForRepo } from "./services/repo-urn.js";
 import { createSessionCommands } from "./sessions/commands.js";
 import { createSettings } from "./settings.js";
 import { type Agent, parseAgents } from "./sidebar/agents.js";
@@ -1208,6 +1213,10 @@ export function activateWithDeps(
   });
   ctx.subscriptions.push(egressFeed);
 
+  // Assigned once the service caches exist, further down; the state listener
+  // below runs only after activation has finished, so it never sees the no-op.
+  let dropServiceCaches: () => void = () => undefined;
+
   let hitlSubscription: DisposableLike | undefined;
   let connectorConfigSubscription: DisposableLike | undefined;
   let egressSubscription: DisposableLike | undefined;
@@ -1298,6 +1307,8 @@ export function activateWithDeps(
     void deps.commands.executeCommand("setContext", "nimbus.connected", s.kind === "connected");
     if (s.kind === "connected") {
       resubscribe();
+      // The catalog and deploy checks belong to the Gateway that produced them.
+      dropServiceCaches();
       void agentKit.maybeHint();
       log.info(`Nimbus connected to Gateway at ${s.socketPath}`);
       return;
@@ -1413,6 +1424,41 @@ export function activateWithDeps(
     getClient: () => nimbus(),
   });
   const gitApi = deps.git ?? createRealGitApi(log);
+  // The forge repository a path (a file, or a repository root) belongs to, read
+  // from its repository's remote. Shared by Open Referenced Item and the
+  // context panel's Service signal.
+  const forgeInRepos = (
+    repos: readonly GitRepositoryLike[],
+    fileName: string,
+  ): ForgeRepo | undefined => {
+    const repo = repoContaining(repos, fileName);
+    if (repo === undefined) return undefined;
+    const remote = chooseRemote(repo.remotes(), repo.upstreamRemote());
+    if (remote?.fetchUrl === undefined) return undefined;
+    return parseRemote(remote.fetchUrl, settings.branchForgeHosts());
+  };
+  const forgeForPath = async (fileName: string): Promise<ForgeRepo | undefined> => {
+    const api = await gitApi();
+    return forgeInRepos(api?.repositories() ?? [], fileName);
+  };
+  // The service catalog and deploy checks: read-only Gateway calls that reach
+  // no model, so outside the egress gate. Built once; the context panel, hover,
+  // branch view and reconnect handling share these.
+  const servicesClient = () => (connection.current().kind === "connected" ? nimbus() : undefined);
+  const catalogCache = createCatalogCache({ client: servicesClient, now: () => Date.now(), log });
+  const deployCheckCache = createDeployCheckCache({
+    client: servicesClient,
+    now: () => Date.now(),
+    log,
+  });
+  // Your branch's Deploy check group, from the catalog; its last-known lists
+  // are dropped with the caches so a new Gateway never shows the old one's.
+  const declaredServices = createDeclaredServices({ catalog: catalogCache });
+  dropServiceCaches = (): void => {
+    catalogCache.clear();
+    deployCheckCache.clear();
+    declaredServices.clear();
+  };
 
   // Your branch. Every read is the LOCAL index (items.resolve, items.reviews,
   // index.queryItems) — no forge request and no model — so, like the
@@ -1586,7 +1632,14 @@ export function activateWithDeps(
       showHandled: showHandled(),
       activeKey: walk.active()?.key,
     }),
+    deployCheck: {
+      // Synchronous, from the catalog's fresh read. A cold catalog starts a read
+      // here (never awaited) and the view refreshes when it fills.
+      declaredServices,
+      check: (service, branch) => deployCheckCache.get(service, branch),
+    },
   });
+  ctx.subscriptions.push(catalogCache.onDidFill(() => branchView.refresh()));
 
   // onDidChange fires on every working-tree update (a keystroke's save, a
   // stage), so a repository ticks the watcher only when what the watcher
@@ -1758,6 +1811,14 @@ export function activateWithDeps(
     contextEnabled: () => settings.contextEnabled(),
     connectorHealth: () => connectorHealth,
     branch: () => branchRowInput(branchWatcher.current(), (prKey) => handledStore.marks(prKey)),
+    services: {
+      catalog: catalogCache,
+      deploy: deployCheckCache,
+      repoUrn: async (repoRoot) => {
+        const forge = await forgeForPath(repoRoot);
+        return forge === undefined ? undefined : repoUrn(forge);
+      },
+    },
   });
   ctx.subscriptions.push(contextView);
 
@@ -1931,6 +1992,11 @@ export function activateWithDeps(
     },
     activeEditor: activeFileEditor,
     roots: egressRoots,
+    repoRelative: async (fileName) => {
+      const api = await gitApi();
+      const repo = repoContaining(api?.repositories() ?? [], fileName);
+      return repo === undefined ? undefined : toRelativeRef(fileName, [repo.rootPath]);
+    },
     now: () => Date.now(),
     openReadonly: openReadonlyJson,
     namespaces: briefNamespaces,
@@ -1982,6 +2048,20 @@ export function activateWithDeps(
       return await client.agentsWhyPeek(whyParams(p));
     },
     enabled: () => settings.showHoverBlame(),
+    // Synchronous on purpose: the git API reference and the catalog cache are
+    // both already in memory, so the hover never waits on the Gateway for this
+    // line. A cold cache is filled in the background for the next hover.
+    serviceLine: (absPath) => {
+      const forge = forgeInRepos(branchGit?.repositories() ?? [], absPath);
+      if (forge === undefined) return undefined;
+      const read = catalogCache.peek();
+      if (read === undefined) {
+        void catalogCache.get();
+        return undefined;
+      }
+      const summary = ownerSummary(servicesForRepo(read.services, repoUrn(forge)));
+      return summary === undefined ? undefined : `Service: ${summary}`;
+    },
     // The review card owns the walkthrough's active line; blame yields
     // exactly where the card answers, and nowhere else.
     suppressed: (t) => walk.card(t.ref, t.line) !== undefined,
@@ -2203,7 +2283,25 @@ export function activateWithDeps(
   };
   register("nimbus.branch.showHandled", () => setShowHandled(true));
   register("nimbus.branch.hideHandled", () => setShowHandled(false));
+  // Opens the full check for a row. The row's verdict is never trusted: the
+  // check is re-read through the cache, and the arguments must be two strings.
+  register("nimbus.branch.openDeployCheck", (...raw: unknown[]) =>
+    openDeployCheck(raw, {
+      catalog: catalogCache,
+      deploy: deployCheckCache,
+      open: openReadonlyJson,
+      message: (text) => void deps.window.showInformationMessage(text, {}),
+      safeUrl: safeExternalUrl,
+    }),
+  );
+  register("nimbus.refreshServices", () => {
+    dropServiceCaches();
+    branchView.refresh();
+    contextView?.recollect();
+  });
   register("nimbus.refreshBranch", async () => {
+    const current = branchWatcher.current();
+    deployCheckCache.invalidate(current.kind === "ready" ? current.branch : undefined);
     await branchWatcher.tick();
     // A completed tick refreshes the view through onTick; this covers the one
     // that does not complete — a latched watcher returns without ticking.
@@ -2263,6 +2361,8 @@ export function activateWithDeps(
         else if (outcome.kind === "unreachable") void deps.window.showWarningMessage(text);
         else void deps.window.showInformationMessage(text, {});
       }
+      const after = branchWatcher.current();
+      deployCheckCache.invalidate(after.kind === "ready" ? after.branch : undefined);
       await branchWatcher.tick();
       branchView.refresh();
       if (result.stillRunning.length > 0) {
@@ -3750,14 +3850,7 @@ export function activateWithDeps(
     window: deps.window,
     activeEditor: () => deps.window.activeTextEditor,
     client: () => (connection.current().kind === "connected" ? nimbus() : undefined),
-    forgeFor: async (fileName) => {
-      const api = await gitApi();
-      const repo = repoContaining(api?.repositories() ?? [], fileName);
-      if (repo === undefined) return undefined;
-      const remote = chooseRemote(repo.remotes(), repo.upstreamRemote());
-      if (remote?.fetchUrl === undefined) return undefined;
-      return parseRemote(remote.fetchUrl, settings.branchForgeHosts());
-    },
+    forgeFor: forgeForPath,
     openExternalUrl,
     noteTransportFailure: (e) => connection.noteTransportFailure(e),
     log,
@@ -3779,6 +3872,7 @@ export function activateWithDeps(
 
   register("nimbus.brief.why", (args) => briefCommands.why(briefArgs(args)));
   register("nimbus.brief.ghost", (args) => briefCommands.ghost(briefArgs(args)));
+  register("nimbus.brief.ownership", () => briefCommands.ownership());
   register("nimbus.brief.conflicts", (args) => briefCommands.conflicts(briefArgs(args)));
   register("nimbus.brief.huddle", () => briefCommands.huddle());
   register("nimbus.brief.janitor", () => briefCommands.janitor());

@@ -358,6 +358,11 @@
         "category": "Nimbus"
       },
       {
+        "command": "nimbus.brief.ownership",
+        "title": "Who owns this?",
+        "category": "Nimbus"
+      },
+      {
         "command": "nimbus.brief.huddle",
         "title": "Team huddle",
         "category": "Nimbus"
@@ -386,6 +391,12 @@
         "command": "nimbus.diagnosticPriorOccurrences",
         "title": "Find prior occurrences",
         "category": "Nimbus"
+      },
+      {
+        "command": "nimbus.refreshServices",
+        "title": "Refresh Services",
+        "category": "Nimbus",
+        "icon": "$(refresh)"
       },
       {
         "command": "nimbus.refreshConnectors",
@@ -503,6 +514,11 @@
       {
         "command": "nimbus.branch.goToComment",
         "title": "Go to Review Comment",
+        "category": "Nimbus"
+      },
+      {
+        "command": "nimbus.branch.openDeployCheck",
+        "title": "Open Deploy Check",
         "category": "Nimbus"
       },
       {
@@ -771,6 +787,10 @@
           "when": "editorIsOpen"
         },
         {
+          "command": "nimbus.brief.ownership",
+          "when": "editorIsOpen"
+        },
+        {
           "command": "nimbus.openAuditEntry",
           "when": "false"
         },
@@ -888,6 +908,10 @@
         },
         {
           "command": "nimbus.branch.goToComment",
+          "when": "false"
+        },
+        {
+          "command": "nimbus.branch.openDeployCheck",
           "when": "false"
         },
         {
@@ -1188,6 +1212,11 @@
         },
         {
           "command": "nimbus.brief.conflicts",
+          "when": "editorTextFocus",
+          "group": "nimbus@9"
+        },
+        {
+          "command": "nimbus.brief.ownership",
           "when": "editorTextFocus",
           "group": "nimbus@9"
         },

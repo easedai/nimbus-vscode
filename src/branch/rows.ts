@@ -1,4 +1,5 @@
-import type { ReviewEntry } from "@nimbus-dev/client";
+import type { ReviewEntry, ServiceView } from "@nimbus-dev/client";
+import { type DeployCheck, deployVerdictLine } from "../services/deploy-check.js";
 import { formatRelativeTime } from "../sidebar/relative-time.js";
 import type { SidebarItem } from "../sidebar/tree-view.js";
 import { canSuggestFix } from "./card.js";
@@ -266,11 +267,62 @@ function runRow(
   };
 }
 
+export const DEPLOY_GROUP_ID = "nimbus.branch.deployCheck";
+export const OPEN_DEPLOY_CHECK = "nimbus.branch.openDeployCheck";
+
+/** The group's placeholder: its children load on expand, never with the root. */
+export interface DeployGroupPayload {
+  readonly branch: string;
+  readonly services: readonly ServiceView[];
+}
+
+function deployGroupRow(branch: string, services: readonly ServiceView[]): SidebarItem {
+  return {
+    id: DEPLOY_GROUP_ID,
+    label: "Deploy check",
+    iconId: "rocket",
+    children: [],
+    collapsible: true,
+    expanded: true,
+    // What the group was rendered from, so expanding it never re-reads the catalog.
+    payload: { branch, services } satisfies DeployGroupPayload,
+  };
+}
+
+/** The command's arguments, or undefined unless it is exactly two strings. */
+export function deployCheckArgs(raw: unknown): [string, string] | undefined {
+  if (!Array.isArray(raw) || raw.length !== 2) return undefined;
+  const [service, branch] = raw as unknown[];
+  return typeof service === "string" && typeof branch === "string" ? [service, branch] : undefined;
+}
+
+/** One service's row under the group. */
+export function deployCheckRow(serviceId: string, branch: string, check: DeployCheck): SidebarItem {
+  const line = deployVerdictLine(check);
+  return {
+    id: `${DEPLOY_GROUP_ID}:${serviceId}`,
+    label: serviceId,
+    iconId: "rocket",
+    ...(line === undefined ? {} : { description: line.replace(/^Deploy check: /, "") }),
+    command: {
+      command: OPEN_DEPLOY_CHECK,
+      title: "Open Deploy Check",
+      arguments: [serviceId, branch],
+    },
+  };
+}
+
+export const DEPLOY_FAILED_ROW: SidebarItem = {
+  label: "Couldn't run the deploy check",
+  iconId: "warning",
+};
+
 /** Render a branch snapshot as sidebar rows. Pure: every string shown is built here. */
 export function branchRows(
   s: BranchState,
   now: number,
   view: CommentView = NO_COMMENT_VIEW,
+  deployServices: readonly ServiceView[] = [],
 ): SidebarItem[] {
   if (s.kind === "idle") return idleRows(s.reason);
 
@@ -282,6 +334,7 @@ export function branchRows(
 
   rows.push(...prRows(s, age));
   if (s.run !== undefined) rows.push(runRow(s.run, now));
+  if (deployServices.length > 0) rows.push(deployGroupRow(s.branch, deployServices));
   if (s.reviews !== undefined) {
     const children = reviewRows(s.reviews.reviews);
     if (children.length > 0) {
