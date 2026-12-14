@@ -14,15 +14,15 @@ export function createRealChatPanelFactory(log: Logger): ChatPanelFactory {
   const mediaRoot = vscode.Uri.joinPath(vscode.Uri.file(__dirname), "..", "media");
 
   return {
-    createOrReveal(): ChatPanel {
+    createOrReveal(opts?: { preserveFocus?: boolean }): ChatPanel {
       if (current !== undefined) {
-        current.reveal();
+        current.reveal(opts);
         return current;
       }
       const panel = vscode.window.createWebviewPanel(
         "nimbus.chat",
         "Nimbus",
-        vscode.ViewColumn.Beside,
+        { viewColumn: vscode.ViewColumn.Beside, preserveFocus: opts?.preserveFocus ?? false },
         {
           enableScripts: true,
           retainContextWhenHidden: true,
@@ -85,13 +85,13 @@ function wrapWebviewPanel(
       return panel.active;
     },
     webview: webviewLike,
-    reveal: () => panel.reveal(),
+    reveal: (_column, preserveFocus) => panel.reveal(undefined, preserveFocus ?? false),
     dispose: () => panel.dispose(),
     onDidDispose: (h) => panel.onDidDispose(h),
     onDidChangeViewState: (h) => panel.onDidChangeViewState(h),
   };
   return {
-    reveal: () => panel.reveal(),
+    reveal: (opts) => panel.reveal(undefined, opts?.preserveFocus ?? false),
     dispose: () => panel.dispose(),
     panel: () => panelLike,
     onDispose: (h) => disposeListeners.push(h),
@@ -114,9 +114,10 @@ const CHAT_ROOT = `
       <span id="status"></span>
     </div>
     <div id="attach-row">
-      <div id="attach-mount"></div>
+      <div id="suggest-mount"></div><div id="attach-mount"></div>
       <button type="button" id="attach-btn" title="Attach context">Attach…</button>
     </div>
+    <div id="mention-mount"></div>
     <form id="input-form">
       <textarea id="input-text" rows="2" placeholder="Ask Nimbus… (Cmd/Ctrl+Enter to send)"></textarea>
       <button type="submit" id="input-send">Send</button>

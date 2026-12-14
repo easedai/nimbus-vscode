@@ -44,6 +44,7 @@ export interface QuickPickItemLike {
   label: string;
   description?: string;
   detail?: string;
+  buttons?: ReadonlyArray<{ iconPath: unknown; tooltip?: string }>;
 }
 
 export interface QuickPickLike<T> {
@@ -57,6 +58,7 @@ export interface QuickPickLike<T> {
   onDidChangeValue(cb: (value: string) => void): DisposableLike;
   onDidAccept(cb: () => void): DisposableLike;
   onDidHide(cb: () => void): DisposableLike;
+  onDidTriggerItemButton(cb: (e: { item: T; button: unknown }) => void): DisposableLike;
   show(): void;
   hide(): void;
   dispose(): void;
@@ -242,6 +244,13 @@ export interface WorkspaceApi {
     exclude: string | undefined,
     max: number,
   ): Thenable<Array<{ fsPath: string }>>;
+  /**
+   * Ask's suggested chip forgets a file once its document closes. Optional,
+   * like any addition older fakes lack.
+   */
+  onDidCloseTextDocument?(
+    listener: (d: { uri: { fsPath: string; scheme: string } }) => void,
+  ): DisposableLike;
 }
 
 export interface MementoLike {
