@@ -180,6 +180,19 @@ here from the roadmap, which now holds only work that is not built.
     services and types intact) leaving the preview tab alone;
   - when a warning row leads the list, the top hit is not auto-previewed (the
     first active row is the warning, not a result).
+- **Index view filters and paging.** Unit tests cover the view state, the rows
+  and the commands; not yet checked in a real editor:
+  - *Load more* keeping expanded service groups expanded, and focus in place;
+  - keyboard focus staying on the *Load more* row when it turns into
+    *Loading more…*;
+  - against a pre-12.3.0 Gateway, whether it honours the `services` / `types`
+    / `sinceMs` / `untilMs` filters on `index.queryItems` (if it ignores them
+    the view would say *Filtered:* over unfiltered rows);
+  - the `Showing the first 100 items` note against a Gateway older than
+    12.3.0;
+  - Esc at any step of the *Filter Index…* picker keeping the loaded pages;
+  - the transient *Failed to load index* row during *Reconnect*, and the view
+    returning to page one afterwards.
 - **Diagnostic actions.** The pass of 2026-08-13 against Gateway 2.2.0
   confirmed three entries on an error (never three per diagnostic), none from
   Auto Fix, and none on a Hint. Not checked: the labelling when two diagnostics
