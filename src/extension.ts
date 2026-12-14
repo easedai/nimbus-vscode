@@ -139,6 +139,7 @@ import {
 import { createSearchHistory } from "./search-history.js";
 import { renderSearchPreview } from "./search-preview.js";
 import { describeFilters, parseSearchQuery, toSearchParams, withToken } from "./search-query.js";
+import { createSessionCommands } from "./sessions/commands.js";
 import { createSettings } from "./settings.js";
 import { type Agent, parseAgents } from "./sidebar/agents.js";
 import { createAgentsView } from "./sidebar/agents-view.js";
@@ -674,6 +675,14 @@ export function activateWithDeps(
       void handleWebviewMessage(t, m);
     });
     panel.onDispose(() => {
+      // A reply nobody can see must not later land its `done` and rewrite the
+      // stored session (perhaps one just cleared), so stop it with the panel.
+      const closing = chatController;
+      if (closing?.isStreaming() === true) {
+        closing.stop().catch((e: unknown) => {
+          log.debug(`chat panel closed: stopping the reply failed: ${errMsg(e)}`);
+        });
+      }
       chatController = undefined;
       attachEntry.reset();
       for (const [, resolve] of pendingInlineHitl) resolve(undefined);
@@ -1215,11 +1224,19 @@ export function activateWithDeps(
     if (client === undefined) return [];
     try {
       const { sessions } = await client.sessionList();
-      return sessions;
+      return sessions.map((s) => ({
+        sessionId: s.sessionId,
+        lastWriteAt: s.lastWriteAt,
+        chunkCount: s.chunkCount,
+        title: s.title ?? null,
+        pinned: s.pinned ?? false,
+        pinnedAt: s.pinnedAt ?? null,
+      }));
     } catch (e) {
       // e.g. an older Gateway without session.list. Log a trail, then rethrow
       // so the view renders its "Failed to load sessions" row.
       log.warn(`loadSessions sessionList failed: ${errMsg(e)}`);
+      connection.noteTransportFailure(e);
       throw e;
     }
   };
@@ -1877,6 +1894,72 @@ export function activateWithDeps(
   ctx.subscriptions.push(
     deps.commands.registerCommand("nimbus.refreshConnectors", () => connectorsView.refresh()),
   );
+
+  // The reset New Conversation and the session commands share. `newConversation`
+  // awaits the in-flight reply's cancel, which rejects on a severed connection —
+  // and a reset that stopped there would leave the cleared session as the
+  // current one. The first call has already dropped the reply, so a second one
+  // has nothing to cancel: it clears the store and resets the webview.
+  const resetChat = async (ctl: ChatController): Promise<void> => {
+    activeAgent = undefined;
+    attachEntry.reset();
+    try {
+      await ctl.newConversation();
+    } catch (e) {
+      log.warn(`new conversation: stopping the reply failed: ${errMsg(e)}`);
+      await ctl.newConversation();
+    }
+    agentsView.refresh();
+  };
+
+  // Resume a session in the chat panel and bring the panel forward: on an
+  // already-open panel ensureChatController() returns the cached controller
+  // without revealing it, so a resume from the sidebar behind another tab
+  // would otherwise look like nothing happened.
+  const openSession = async (sessionId: string): Promise<void> => {
+    // Already showing it: just bring it forward, since a resume would cancel
+    // a reply in flight there.
+    if (chatController !== undefined && sessionStore.get() === sessionId) {
+      chatPanelFactory.current()?.reveal();
+      return;
+    }
+    const ctl = ensureChatController();
+    if (ctl === undefined) return;
+    attachEntry.reset();
+    chatPanelFactory.current()?.reveal();
+    await ctl.resume(sessionId, settings.transcriptHistoryLimit());
+  };
+
+  // Session management (rename, pin, search, export, clear) reaches no model:
+  // every RPC is the Gateway's own session store, so none of it is gated.
+  const sessionCommands = createSessionCommands({
+    window: deps.window,
+    client: () => nimbus(),
+    currentSessionId: () => sessionStore.get(),
+    isReplying: () => chatController?.isStreaming() ?? false,
+    // Clearing the current session must not open the panel just to reset it:
+    // with no controller, clearing the store is the whole reset.
+    resetConversation: async () => {
+      if (chatController !== undefined) {
+        await resetChat(chatController);
+        return;
+      }
+      activeAgent = undefined;
+      attachEntry.reset();
+      await sessionStore.clear();
+      agentsView.refresh();
+    },
+    openSession,
+    openMarkdown: (fileName, content) => openUntitled({ fileName, content }),
+    refresh: () => sessionsView.refresh(),
+    noteTransportFailure: (e) => connection.noteTransportFailure(e),
+    log,
+    now: () => Date.now(),
+  });
+  for (const [id, handler] of Object.entries(sessionCommands)) {
+    // Returned, not voided, so a caller (and a test) can await the command.
+    register(id, (node?: unknown) => handler(node));
+  }
 
   // Your branch's commands. openUrl takes a row's argument, which comes from a
   // third party (a PR's url), so it re-checks what it is handed rather than
@@ -2995,12 +3078,11 @@ export function activateWithDeps(
   });
 
   register("nimbus.newConversation", async () => {
+    // ensureChatController() first, so New Conversation still opens the panel
+    // (or says it is not connected) before resetting it.
     const ctl = ensureChatController();
     if (ctl === undefined) return;
-    activeAgent = undefined;
-    attachEntry.reset();
-    await ctl.newConversation();
-    agentsView.refresh();
+    await resetChat(ctl);
   });
 
   register("nimbus.openAgentChat", async (...args) => {
@@ -3174,10 +3256,7 @@ export function activateWithDeps(
   register("nimbus.openSession", async (...args) => {
     const sessionId = typeof args[0] === "string" ? args[0] : "";
     if (sessionId.length === 0) return;
-    const ctl = ensureChatController();
-    if (ctl === undefined) return;
-    attachEntry.reset();
-    await ctl.resume(sessionId, settings.transcriptHistoryLimit());
+    await openSession(sessionId);
   });
 
   register("nimbus.openAuditEntry", async (...args) => {
