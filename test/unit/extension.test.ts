@@ -85,6 +85,7 @@ function makeFakeClient(overrides: Partial<ClientLike> = {}): () => Promise<Clie
     close: async () => undefined,
     subscribeHitl: () => ({ dispose: () => undefined }),
     subscribeConnectorConfigChanged: () => ({ dispose: () => undefined }),
+    subscribeEgressAppended: () => ({ dispose: () => undefined }),
     askStream: () => ({}),
     cancelStream: async () => ({ ok: true }),
     getSessionTranscript: async () => ({ sessionId: "", turns: [], hasMore: false }),
@@ -121,6 +122,9 @@ class FakeClassClient {
     return { dispose: () => undefined };
   }
   subscribeConnectorConfigChanged(): { dispose(): void } {
+    return { dispose: () => undefined };
+  }
+  subscribeEgressAppended(): { dispose(): void } {
     return { dispose: () => undefined };
   }
   connectorListStatus(): Promise<unknown[]> {
@@ -1508,6 +1512,154 @@ describe("activateWithDeps", () => {
       await cmd(f, "nimbus.clearAllSessions")();
       expect(order).toEqual(["clear:undefined"]);
       expect(f.infoMessages).toContain("Nimbus: sessions cleared — kept 1 pinned");
+    });
+  });
+
+  describe("audit commands", () => {
+    const sessionRow = (sessionId: string): { payload: SessionRow } => ({
+      payload: {
+        sessionId,
+        lastWriteAt: 1,
+        chunkCount: 2,
+        title: null,
+        pinned: false,
+        pinnedAt: null,
+      },
+    });
+    const call = (over: Record<string, unknown> = {}) => ({
+      id: 1,
+      toolId: "fs.read",
+      service: "filesystem",
+      status: "ok",
+      calledAt: 1_700_000_000_000,
+      durationMs: 5,
+      sessionId: "abcdef1234567890",
+      params: { path: "src/a.ts" },
+      resultEnvelope: "{}",
+      ...over,
+    });
+    // Picks the offered item whose label matches, so its own `pick` runs.
+    const answerScope = (
+      f: ReturnType<typeof makeFixture>,
+      label: string,
+      seen: string[][],
+    ): void => {
+      vi.mocked(f.deps.window.showQuickPick).mockImplementationOnce((async (items: unknown) => {
+        const list = (await items) as Array<{ label: string }>;
+        seen.push(list.map((i) => i.label));
+        return list.find((i) => i.label === label);
+      }) as never);
+    };
+
+    test("registers the three audit commands", async () => {
+      const f = makeFixture({});
+      activateWithDeps(f.ctx, f.deps);
+      await waitForConnect();
+      for (const id of [
+        "nimbus.showApprovalHistory",
+        "nimbus.showToolCalls",
+        "nimbus.verifyAuditChain",
+      ]) {
+        expect(f.commandHandlers.has(id), `command ${id} missing`).toBe(true);
+      }
+    });
+
+    test("Show Tool Calls from a Sessions row reads that session and opens a read-only document", async () => {
+      const auditToolCalls = vi.fn(async () => ({
+        toolCalls: [call()],
+        hasMore: false,
+        nextCursor: null,
+      }));
+      const f = makeFixture({
+        openClient: makeFakeClient({ auditToolCalls } as unknown as Partial<ClientLike>),
+      });
+      activateWithDeps(f.ctx, f.deps);
+      await waitForConnect();
+      const result = cmd(f, "nimbus.showToolCalls")(sessionRow("abcdef1234567890"));
+      expect(result).toBeInstanceOf(Promise);
+      await result;
+      expect(auditToolCalls).toHaveBeenCalledWith({ sessionId: "abcdef1234567890", limit: 100 });
+      expect(f.openedDocs).toHaveLength(1);
+      expect(f.openedDocs[0]?.title).toBe("Tool calls — session abcdef12.md");
+      expect(f.openedDocs[0]?.content).toContain("fs.read");
+    });
+
+    test("Verify Audit Chain runs the full, idempotent verify", async () => {
+      const auditVerify = vi.fn(async () => ({ ok: true, verifiedRows: 42 }));
+      const f = makeFixture({
+        openClient: makeFakeClient({ auditVerify } as unknown as Partial<ClientLike>),
+      });
+      activateWithDeps(f.ctx, f.deps);
+      await waitForConnect();
+      await cmd(f, "nimbus.verifyAuditChain")();
+      expect(auditVerify).toHaveBeenCalledWith({ full: true });
+      expect(f.infoMessages).toContain("Audit chain intact — 42 rows verified.");
+    });
+
+    test("an audit command while disconnected says so and prompts for nothing", async () => {
+      const f = makeFixture({ openClient: disconnectedClient() });
+      activateWithDeps(f.ctx, f.deps);
+      await waitForConnect();
+      await cmd(f, "nimbus.showApprovalHistory")();
+      expect(f.errorMessages).toContain("Nimbus: not connected to the Gateway.");
+      expect(f.deps.window.showQuickPick).not.toHaveBeenCalled();
+    });
+
+    test("the file scope is offered for a file inside folder 0 and matches its path", async () => {
+      const auditToolCalls = vi.fn(async () => ({
+        toolCalls: [call(), call({ id: 2, params: { path: "src/b.ts" } })],
+        hasMore: false,
+        nextCursor: null,
+      }));
+      const f = makeFixture({
+        openClient: makeFakeClient({ auditToolCalls } as unknown as Partial<ClientLike>),
+        workspaceFolders: [{ uri: { fsPath: "/home/dev/proj" } }],
+        activeEditor: { text: "x", fileName: "/home/dev/proj/src/a.ts" },
+      });
+      activateWithDeps(f.ctx, f.deps);
+      await waitForConnect();
+      const seen: string[][] = [];
+      answerScope(f, "Calls mentioning this file", seen);
+      await cmd(f, "nimbus.showToolCalls")();
+      expect(seen[0]).toContain("Calls mentioning this file");
+      expect(f.openedDocs[0]?.title).toBe("Tool calls — a.ts.md");
+      expect(f.openedDocs[0]?.content).toContain("`src/a.ts`");
+      expect(f.openedDocs[0]?.content).not.toContain("src/b.ts");
+    });
+
+    test.each([
+      ["outside folder 0", "/home/dev/other/a.ts", "file"],
+      ["not a file: document", "/home/dev/proj/src/a.ts", "untitled"],
+    ])("the file scope is not offered for an editor %s", async (_label, fileName, scheme) => {
+      const f = makeFixture({
+        workspaceFolders: [{ uri: { fsPath: "/home/dev/proj" } }],
+        activeEditor: { text: "x", fileName, scheme },
+      });
+      activateWithDeps(f.ctx, f.deps);
+      await waitForConnect();
+      const seen: string[][] = [];
+      answerScope(f, "nothing", seen);
+      await cmd(f, "nimbus.showToolCalls")();
+      expect(seen[0]).not.toContain("Calls mentioning this file");
+      expect(seen[0]).toContain("All recent calls");
+    });
+
+    test("a failing session list under Show Tool Calls is reported once, by the audit command", async () => {
+      const sessionList = vi.fn(async () => {
+        throw new Error("socket closed");
+      });
+      const f = makeFixture({
+        openClient: makeFakeClient({ sessionList } as unknown as Partial<ClientLike>),
+      });
+      activateWithDeps(f.ctx, f.deps);
+      await waitForConnect();
+      const seen: string[][] = [];
+      answerScope(f, "A session…", seen);
+      await cmd(f, "nimbus.showToolCalls")();
+      expect(f.errorMessages).toEqual(["Nimbus: couldn't show tool calls: socket closed."]);
+      expect(f.outputAppendLines.some((l) => l.includes("loadSessions sessionList failed"))).toBe(
+        false,
+      );
     });
   });
 
@@ -6501,6 +6653,173 @@ describe("connector command wiring", () => {
   });
 });
 
+describe("live egress ledger", () => {
+  type Appended = (ev: { headId: number; rowCount: number; ts: number }) => void;
+
+  // A client that hands out its egress.appended handler and counts how many
+  // subscriptions are still live, so a test can push events and see teardown.
+  function egressFeedClient(
+    egressHead: () => Promise<{ head: string; count: number }>,
+    egressList: (params?: unknown) => Promise<{ rows: unknown[] }> = async () => ({ rows: [] }),
+  ): {
+    client: Partial<ClientLike>;
+    push: Appended;
+    disposed: () => number;
+    subscribed: () => number;
+  } {
+    let handler: Appended = () => undefined;
+    let subscribed = 0;
+    let disposed = 0;
+    return {
+      push: (ev) => handler(ev),
+      subscribed: () => subscribed,
+      disposed: () => disposed,
+      client: {
+        egressHead,
+        egressList,
+        subscribeEgressAppended: (cb: Appended) => {
+          handler = cb;
+          subscribed += 1;
+          return {
+            dispose: () => {
+              disposed += 1;
+            },
+          };
+        },
+      } as unknown as Partial<ClientLike>,
+    };
+  }
+
+  test("a burst of appended events polls the badge once, after the debounce", async () => {
+    const egressHead = vi.fn(async () => ({ head: "h", count: 1 }));
+    const feed = egressFeedClient(egressHead);
+    const f = makeFixture({ openClient: makeFakeClient(feed.client) });
+    activateWithDeps(f.ctx, f.deps);
+    await waitForConnect();
+    await flush();
+    egressHead.mockClear();
+    vi.useFakeTimers();
+    try {
+      feed.push({ headId: 4, rowCount: 4, ts: 1 });
+      await vi.advanceTimersByTimeAsync(200);
+      feed.push({ headId: 5, rowCount: 5, ts: 2 });
+      await vi.advanceTimersByTimeAsync(499);
+      expect(egressHead).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(egressHead).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+      teardown(f);
+    }
+  });
+
+  test("the Egress view's append receives the newest headId of a burst", async () => {
+    const ledgerRow = (id: number): Record<string, unknown> => ({
+      id,
+      timestamp: id * 1_000,
+      destination: "gmail",
+      method: `m${id}`,
+      resultStatus: "authorized",
+      hitlStatus: "approved",
+    });
+    const egressList = vi.fn(async (params?: unknown) =>
+      (params as { since?: number } | undefined)?.since === undefined
+        ? { rows: [ledgerRow(3)] }
+        : { rows: [ledgerRow(5)] },
+    );
+    const feed = egressFeedClient(async () => ({ head: "h", count: 1 }), egressList);
+    const f = makeFixture({ openClient: makeFakeClient(feed.client) });
+    activateWithDeps(f.ctx, f.deps);
+    await waitForConnect();
+    await flush();
+    vi.useFakeTimers();
+    try {
+      const provider = f.treeProviders.get("nimbus.egressView");
+      if (!provider) throw new Error("egress view not registered");
+      await provider.getChildren(undefined);
+      expect(egressList).toHaveBeenCalledTimes(1);
+      feed.push({ headId: 4, rowCount: 4, ts: 1 });
+      await vi.advanceTimersByTimeAsync(100);
+      feed.push({ headId: 5, rowCount: 5, ts: 2 });
+      await vi.advanceTimersByTimeAsync(500);
+      expect(egressList).toHaveBeenCalledTimes(2);
+      expect(egressList.mock.calls[1]?.[0]).toMatchObject({ since: 0 });
+      // An append handed 4 would miss it in the read and invalidate the view,
+      // so the next render would reload in full; handed 5, it merged.
+      const rows = (await provider.getChildren(undefined)) as Array<{ label: string }>;
+      expect(rows).toHaveLength(2);
+      expect(egressList).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+      teardown(f);
+    }
+  });
+
+  test("a reconnect disposes the old egress subscription before subscribing again", async () => {
+    const feed = egressFeedClient(async () => ({ head: "h", count: 1 }));
+    const f = makeFixture({ openClient: makeFakeClient(feed.client) });
+    try {
+      activateWithDeps(f.ctx, f.deps);
+      await waitForConnect();
+      expect(feed.subscribed()).toBe(1);
+      expect(feed.disposed()).toBe(0);
+      await cmd(f, "nimbus.reconnect")();
+      await flush();
+      expect(feed.subscribed()).toBe(2);
+      expect(feed.disposed()).toBe(1);
+    } finally {
+      teardown(f);
+    }
+  });
+
+  // The disconnect case below holds even without the cancel, since the badge
+  // poll itself returns early while disconnected. A reconnect is the case only
+  // the cancel catches: the old burst would otherwise fire against the new
+  // connection, after its own connect-time poll.
+  test("a reconnect before the debounce fires cancels the old burst", async () => {
+    const egressHead = vi.fn(async () => ({ head: "h", count: 1 }));
+    const feed = egressFeedClient(egressHead);
+    const f = makeFixture({ openClient: makeFakeClient(feed.client) });
+    activateWithDeps(f.ctx, f.deps);
+    await waitForConnect();
+    await flush();
+    vi.useFakeTimers();
+    try {
+      feed.push({ headId: 4, rowCount: 4, ts: 1 });
+      await cmd(f, "nimbus.reconnect")();
+      await vi.advanceTimersByTimeAsync(0);
+      egressHead.mockClear(); // the reconnect's own connect-time poll
+      await vi.advanceTimersByTimeAsync(600);
+      expect(egressHead).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+      teardown(f);
+    }
+  });
+
+  // Vacuous for the cancel on its own (see above): it pins only that nothing
+  // reads the badge while disconnected.
+  test("no badge read while disconnected", async () => {
+    const egressHead = vi.fn(async () => ({ head: "h", count: 1 }));
+    const feed = egressFeedClient(egressHead);
+    const f = makeFixture({ openClient: connectsOnce(makeFakeClient(feed.client)) });
+    activateWithDeps(f.ctx, f.deps);
+    await waitForConnect();
+    await flush();
+    egressHead.mockClear();
+    vi.useFakeTimers();
+    try {
+      feed.push({ headId: 4, rowCount: 4, ts: 1 });
+      await cmd(f, "nimbus.reconnect")(); // the re-dial fails: disconnected
+      await vi.advanceTimersByTimeAsync(600);
+      expect(egressHead).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+      teardown(f);
+    }
+  });
+});
+
 describe("participant and LM-tool clients", () => {
   test("the participant gets no client while disconnected, and a forwarded retrieval search once connected", async () => {
     let offline: ParticipantDeps | undefined;
@@ -6915,6 +7234,25 @@ describe("search mode filters", () => {
     expect(qp.items.map((i) => (i as { label: string }).label)).toEqual([
       "No matching index records — filters: service github",
     ]);
+  });
+
+  test("a plain query with zero rows points at the troubleshooter", async () => {
+    const { qp } = await open({ rows: () => [] });
+    await type(qp, "auth");
+    expect(qp.items.map((i) => (i as { label: string }).label)).toEqual([
+      'No results — "Nimbus: Troubleshoot Connection" shows the index\'s health.',
+    ]);
+    expect((qp.items[0] as { pickKind: string }).pickKind).toBe("status");
+  });
+
+  test("the troubleshooter hint is not shown with an active filter or a parse error", async () => {
+    const { qp } = await open({ rows: () => [] });
+    await type(qp, "auth service:github");
+    const labels = (): string[] => qp.items.map((i) => (i as { label: string }).label);
+    expect(labels().some((l) => l.includes("Troubleshoot"))).toBe(false);
+    await type(qp, "auth since:7x");
+    expect(labels().some((l) => l.includes("Troubleshoot"))).toBe(false);
+    expect(labels().at(-1)).toBe("No matching index records");
   });
 
   test("Service… offers configured ∪ seen services, and re-opens with the token and the seen sets", async () => {
@@ -7718,6 +8056,103 @@ describe("gateway lifecycle and settings wiring", () => {
       `Socket ${TEST_SOCKET_PATH} is connected, but the Gateway is not responding to ping: ping timed out.`,
     ]);
     expect(f.deps.window.showErrorMessage).not.toHaveBeenCalled();
+  });
+
+  test("a troubleshooter ping that never answers times out after 3 s and still opens the modal", async () => {
+    const f = makeFixture({
+      warnMessageClicks: [undefined],
+      openClient: makeFakeClient({
+        gatewayPing: () => new Promise<never>(() => undefined),
+      } as never),
+    });
+    activateWithDeps(f.ctx, f.deps);
+    await waitForConnect();
+    vi.useFakeTimers();
+    let run: Promise<void>;
+    try {
+      run = cmd(f, "nimbus.troubleshootConnection")() as Promise<void>;
+      await vi.advanceTimersByTimeAsync(3000);
+    } finally {
+      vi.useRealTimers();
+    }
+    await run;
+    expect(f.warnMessages).toEqual([
+      `Socket ${TEST_SOCKET_PATH} is connected, but the Gateway is not responding to ping: timed out after 3 s.`,
+    ]);
+  });
+
+  test("the troubleshooter carries the index health as the modal's detail", async () => {
+    const index = {
+      itemCountByService: {},
+      totalItems: 0,
+      indexSizeBytes: 0,
+      embeddingCoveragePercent: 0,
+      lastSuccessfulSyncByConnector: {},
+      queryLatencyP50Ms: 0,
+      queryLatencyP95Ms: 0,
+      queryLatencyP99Ms: 0,
+    };
+    const indexMetrics = vi.fn(async () => index);
+    const f = makeFixture({
+      warnMessageClicks: [undefined],
+      openClient: makeFakeClient({
+        diagSnapshot: async () => ({ index, hitl: { pendingConsentRequests: 0 } }),
+        diagGetVersion: async () => ({
+          version: "0.0.0-test",
+          commit: "abcdef123",
+          buildId: null,
+          uptimeMs: 0,
+        }),
+        indexMetrics,
+      } as never),
+    });
+    activateWithDeps(f.ctx, f.deps);
+    await waitForConnect();
+    await cmd(f, "nimbus.troubleshootConnection")();
+    const call = vi.mocked(f.deps.window.showWarningMessage).mock.calls[0];
+    expect(call?.[0]).toContain("v0.0.0-test (abcdef1)");
+    const opts = call?.[1] as { modal?: boolean; detail?: string } | undefined;
+    expect(opts?.modal).toBe(true);
+    expect(opts?.detail).toContain("The index is empty");
+    expect(call?.slice(2)).toEqual(["Show Connectors", "Open Logs"]);
+    expect(indexMetrics).not.toHaveBeenCalled();
+  });
+
+  test("the troubleshooter falls back to indexMetrics when the snapshot fails", async () => {
+    const index = {
+      itemCountByService: { github: 3 },
+      totalItems: 3,
+      indexSizeBytes: 2048,
+      embeddingCoveragePercent: 100,
+      lastSuccessfulSyncByConnector: {},
+      queryLatencyP50Ms: 0,
+      queryLatencyP95Ms: 0,
+      queryLatencyP99Ms: 0,
+    };
+    const f = makeFixture({
+      openClient: makeFakeClient({
+        diagSnapshot: async () => {
+          throw new Error("no snapshot");
+        },
+        indexMetrics: async () => index,
+      } as never),
+    });
+    activateWithDeps(f.ctx, f.deps);
+    await waitForConnect();
+    await cmd(f, "nimbus.troubleshootConnection")();
+    const call = vi.mocked(f.deps.window.showInformationMessage).mock.calls[0];
+    expect((call?.[1] as { detail?: string } | undefined)?.detail).toBe(
+      "Index: 3 items from 1 source · 100% with embeddings · 2.0 KB",
+    );
+  });
+
+  test("the troubleshooter passes no detail when the Gateway offers no diag reads", async () => {
+    const f = makeFixture({});
+    activateWithDeps(f.ctx, f.deps);
+    await waitForConnect();
+    await cmd(f, "nimbus.troubleshootConnection")();
+    const call = vi.mocked(f.deps.window.showInformationMessage).mock.calls[0];
+    expect(call?.[1]).toEqual({ modal: true });
   });
 
   test("the Workflows view loads through the live client, and Refresh Workflows repaints it", async () => {
