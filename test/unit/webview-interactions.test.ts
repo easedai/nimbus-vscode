@@ -87,6 +87,20 @@ describe("webview applyMessage", () => {
     expect($("#transcript").innerHTML).toContain("remembered");
   });
 
+  test("hydrating a session with no turns says so, not 'Nothing yet'", () => {
+    dispatch({ type: "reset" });
+    dispatch({ type: "hydrate", turns: [] });
+    expect($("#empty-mount").innerHTML).toContain("No messages to show");
+    expect($("#empty-mount").innerHTML).not.toContain("Nothing yet");
+    dispatch({ type: "userMessage", text: "carry on" });
+    expect($("#empty-mount").innerHTML).toBe("");
+  });
+
+  test("hydrating turns shows no empty state", () => {
+    dispatch({ type: "hydrate", turns: [{ role: "user", text: "x", timestamp: 1 }] });
+    expect($("#empty-mount").innerHTML).toBe("");
+  });
+
   test("userMessage appends a turn and enters streaming mode", () => {
     dispatch({ type: "userMessage", text: "ask me" });
     expect($("#transcript").innerHTML).toContain("ask me");
@@ -471,9 +485,8 @@ describe("@ mentions", () => {
     expect(input().getAttribute("aria-expanded")).toBe("true");
   });
 
-  test("ArrowDown+Enter posts mentionPick and removes @at from the text", () => {
+  test("Enter posts mentionPick for the preselected first row and removes @at", () => {
     openWith("fix @at");
-    key("ArrowDown");
     expect(input().getAttribute("aria-activedescendant")).toBe("mention-opt-0");
     const ev = key("Enter");
     expect(ev.defaultPrevented).toBe(true);
@@ -509,8 +522,28 @@ describe("@ mentions", () => {
     expect(posted.filter((m) => m.type === "mentionPick" || m.type === "submitAsk")).toEqual([]);
   });
 
-  test("Enter with nothing highlighted keeps its default", () => {
+  test("ArrowDown moves off the preselected first row", () => {
+    const second = { ...fileItem, key: "m1:1", label: "src/other.ts" };
+    openWith("fix @at", [fileItem, second]);
+    key("ArrowDown");
+    expect(input().getAttribute("aria-activedescendant")).toBe("mention-opt-1");
+    key("Enter");
+    expect(posted.at(-1)).toEqual({ type: "mentionPick", key: "m1:1" });
+  });
+
+  test("Tab takes the preselected row; ArrowUp from it wraps to the last", () => {
+    const second = { ...fileItem, key: "m1:1", label: "src/other.ts" };
+    openWith("fix @at", [fileItem, second]);
+    key("ArrowUp");
+    expect(input().getAttribute("aria-activedescendant")).toBe("mention-opt-1");
+    key("ArrowDown");
+    expect(key("Tab").defaultPrevented).toBe(true);
+    expect(posted.at(-1)).toEqual({ type: "mentionPick", key: "m1:0" });
+  });
+
+  test("after Esc, Enter keeps its default", () => {
     openWith("fix @at");
+    key("Escape");
     expect(key("Enter").defaultPrevented).toBe(false);
     expect(posted.filter((m) => m.type === "mentionPick")).toEqual([]);
   });

@@ -163,7 +163,8 @@ review and its build, and reading code you did not write.
     build and comments.
   - **A Bitbucket fork link for the drafted PR description.** A Bitbucket
     fork gets *Copy* only, because the cross-repository `dest` form of its
-    new-pull-request URL could not be confirmed. Done when: that form is
+    new-pull-request URL could not be confirmed (re-checked 2026-12-14: still
+    no documented form). Done when: that form is
     confirmed against a real Bitbucket fork and `pr-url.ts` builds it.
 
 ### Phase 2 — Answers become edits
@@ -187,6 +188,12 @@ in the troubleshooter have all shipped.
 
 - **Raw SQL query panel** — revisits the no-raw-SQL rule deliberately, with
   `no-raw-sql-guard.test.ts` changed on purpose, not worked around.
+- **A lens on arrow-function consts** — TypeScript reports
+  `const f = () => {}` as a variable, so it gets neither the *Ask Nimbus* lens
+  nor *Attach Enclosing Function to Ask* (found 2026-12-14). Treating a
+  variable whose initialiser is a function as a candidate needs a check of
+  the initialiser that the symbol provider does not give, so it needs its own
+  design.
 - **Compare agents** — ask several agents the same question and diff the answers
   (`agentInvoke` fan-out).
 - **Workflow authoring** — `workflowSave` / `workflowDelete` exist, but

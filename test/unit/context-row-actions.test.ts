@@ -6,6 +6,7 @@ import {
   type RowAction,
   type RowActionDeps,
   runRowAction,
+  symbolLine,
   toWireSection,
   urlAction,
 } from "../../src/context/row-actions.js";
@@ -244,5 +245,92 @@ describe("runRowAction", () => {
     const { deps, calls } = makeDeps();
     await runRowAction({ kind: "connector", serviceId: "github" }, deps);
     expect(calls).toEqual(["reveal github"]);
+  });
+});
+
+describe("symbolLine", () => {
+  // The escapeHtml case from a real index: excerptStartLine 12 (one-based),
+  // the declaration on line 18.
+  const file = [
+    "// one",
+    "",
+    "const HTML_ESCAPES: Record<string, string> = {",
+    '  "&": "&amp;",',
+    "};",
+    "",
+    "/** Escapes the five characters. */",
+    "export function escapeHtml(s: string): string {",
+    "  return s;",
+    "}",
+  ];
+  const at = (n: number): string => file[n] ?? "";
+
+  test("finds the symbol below the excerpt start", () => {
+    expect(symbolLine(at, file.length, 1, "escapeHtml")).toBe(7);
+  });
+
+  test("a name inside a longer word does not match", () => {
+    const lines = ["const escapeHtmlAll = 1;", "function escapeHtml() {}"];
+    expect(symbolLine((n) => lines[n] ?? "", lines.length, 0, "escapeHtml")).toBe(1);
+  });
+
+  test("no symbol, or none found in the window, keeps the start line", () => {
+    expect(symbolLine(at, file.length, 2, undefined)).toBe(2);
+    expect(symbolLine(at, file.length, 2, "missing")).toBe(2);
+  });
+
+  test("past the window, a moved declaration is found by its declaration", () => {
+    // renderDiffBlock, indexed at 174 (excerpt start) and now on 207.
+    const lines = [
+      ...Array.from({ length: 20 }, () => "x"),
+      "  renderDiffBlock(files);",
+      ...Array.from({ length: 10 }, () => "x"),
+      "export function renderDiffBlock(files: string[]): string {",
+    ];
+    expect(symbolLine((n) => lines[n] ?? "", lines.length, 0, "renderDiffBlock")).toBe(31);
+  });
+
+  test("past the window with no declaration, the start line stays", () => {
+    const lines = [...Array.from({ length: 20 }, () => "x"), "far();"];
+    expect(symbolLine((n) => lines[n] ?? "", lines.length, 0, "far")).toBe(0);
+  });
+
+  test("of two declarations, the one nearest the indexed line wins", () => {
+    const lines = [
+      "function dup() {}",
+      ...Array.from({ length: 30 }, () => "x"),
+      "function dup() {}",
+      ...Array.from({ length: 30 }, () => "x"),
+    ];
+    expect(symbolLine((n) => lines[n] ?? "", lines.length, 45, "dup")).toBe(31);
+  });
+
+  test("a start past the end clamps to the last line, then finds the declaration", () => {
+    expect(symbolLine(at, file.length, 99, undefined)).toBe(file.length - 1);
+    expect(symbolLine(at, file.length, 99, "escapeHtml")).toBe(7);
+  });
+
+  test("a $-named symbol matches literally, and odd names are not used as patterns", () => {
+    const lines = ["x", "const $state = 1;"];
+    expect(symbolLine((n) => lines[n] ?? "", lines.length, 0, "$state")).toBe(1);
+    expect(symbolLine((n) => lines[n] ?? "", lines.length, 0, "a.*b")).toBe(0);
+  });
+
+  test("a file action passes its symbol to openFile", async () => {
+    const seen: unknown[] = [];
+    await runRowAction(
+      { kind: "file", root: "/r", relPath: "a.ts", line: 3, symbol: "foo" },
+      {
+        executeCommand: async () => undefined,
+        openExternal: async () => true,
+        realpath: async (p) => p,
+        openFile: async (...a) => {
+          seen.push(a);
+        },
+        revealConnector: async () => undefined,
+        warn: () => undefined,
+      },
+    );
+    expect(seen).toEqual([[expect.stringContaining("a.ts"), 3, "foo"]]);
   });
 });

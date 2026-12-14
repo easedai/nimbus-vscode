@@ -1,3 +1,5 @@
+import { randomUUID } from "node:crypto";
+
 import type { AskStreamHandle, AskStreamOptions, StreamEvent } from "@nimbus-dev/client";
 
 import { errMsg, type Logger } from "../logging.js";
@@ -33,6 +35,13 @@ export interface ChatControllerDeps {
   readFile(path: string): string | undefined;
   /** Fired after the attachment set changes (attach, detach, conversation switch). */
   onAttachmentsChanged?: () => void;
+  /**
+   * Fired when a turn's stream ends, however it ends: the Gateway may have
+   * recorded a new session or a new last write, so the Sessions view refreshes.
+   */
+  onTurnEnded?: () => void;
+  /** Mints the id of a new conversation's session. Defaults to a random UUID. */
+  newSessionId?: () => string;
 }
 
 export interface ChatController {
@@ -48,13 +57,16 @@ export interface ChatController {
   attachments(): readonly Attachment[];
 }
 
+// Every turn carries a session id, minted here for a conversation's first
+// turn. Gateway 12.7.4 answers a streamed Ask with `done.sessionId` "" and
+// records a session only for an id the client supplies, so waiting for the
+// Gateway to assign one left the Sessions view empty and chat resume dead. A
+// Gateway that does assign one still wins: handleEvent stores it on "done".
 function buildAskStreamOptions(
-  sessionStore: SessionStore,
+  sessionId: string,
   agent: (() => string) | undefined,
 ): AskStreamOptions {
-  const opts: AskStreamOptions = {};
-  const sid = sessionStore.get();
-  if (sid !== undefined) opts.sessionId = sid;
+  const opts: AskStreamOptions = { sessionId };
   const agentName = agent?.() ?? "";
   if (agentName.length > 0) opts.agent = agentName;
   return opts;
@@ -187,7 +199,11 @@ export function createChatController(deps: ChatControllerDeps): ChatController {
       // Only persist when this stream is still the active one — a concurrent
       // resume()/stop()/newConversation() may have superseded it, and a late
       // "done" must not clobber the session they switched to.
-      if (ev.sessionId.length > 0 && active === handle) {
+      if (
+        ev.sessionId.length > 0 &&
+        active === handle &&
+        ev.sessionId !== deps.sessionStore.get()
+      ) {
         await deps.sessionStore.set(ev.sessionId);
       }
       return true;
@@ -259,7 +275,9 @@ export function createChatController(deps: ChatControllerDeps): ChatController {
       // stand with no retraction (no synchronous askStream() throw to catch
       // it) and the buffered turn chips would leak into the NEXT turn's
       // bubble instead of this one's.
-      const opts = buildAskStreamOptions(deps.sessionStore, deps.agent);
+      const stored = deps.sessionStore.get();
+      const sessionId = stored ?? (deps.newSessionId ?? randomUUID)();
+      const opts = buildAskStreamOptions(sessionId, deps.agent);
       // Resolve now, not at attach time, so a file edited since attaching sends
       // what the user is actually looking at. The manifest is posted BEFORE the
       // request goes out: the composer is this surface's pre-flight preview, so
@@ -307,6 +325,23 @@ export function createChatController(deps: ChatControllerDeps): ChatController {
         return;
       }
       active = handle;
+      // A minted id is stored as soon as the request is out, before the reply,
+      // so a session the Gateway records mid-turn is already the current one
+      // (Clear Session, resume on reload). Not awaited: start() must not
+      // suspend between taking `active` and consuming the stream, or a Stop in
+      // that gap would leave it consuming a stream it no longer owns. The
+      // write is issued here, synchronously, so a later clear() or set() from
+      // newConversation()/resume() is issued after it and wins. A failed write
+      // costs only the session link, so it is logged, not shown.
+      if (stored === undefined) {
+        const warn = (e: unknown): void => {
+          deps.log.warn(`ask: couldn't store the session id: ${errMsg(e)}`);
+        };
+        // A store that throws rather than rejects must not skip the try below,
+        // which is what releases `active`: the executor runs synchronously, and
+        // a throw in it becomes this promise's rejection.
+        new Promise<unknown>((resolve) => resolve(deps.sessionStore.set(sessionId))).catch(warn);
+      }
       post({ type: "userMessage", text: input });
       try {
         const sawContent = await consumeStream(handle);
@@ -337,6 +372,7 @@ export function createChatController(deps: ChatControllerDeps): ChatController {
           deps.unregisterStreamWithHitl(handle.streamId);
         }
         if (active === handle) active = undefined;
+        deps.onTurnEnded?.();
       }
     },
     async stop(): Promise<void> {

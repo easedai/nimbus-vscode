@@ -37,6 +37,91 @@ const EGRESS_LIMIT = 200;
 // Gateway clock step cannot hide a row between two reads.
 const APPEND_OVERLAP_MS = 5_000;
 
+// The most rows one egressList call returns: the Gateway clamps `limit` to
+// 1..5000.
+const READ_MAX = 5_000;
+
+// The windows a full load tries, newest first, widening until one holds at
+// least `limit` rows. The last is unbounded: the whole ledger.
+const LOAD_WINDOWS_MS = [
+  5 * 60_000,
+  60 * 60_000,
+  24 * 60 * 60_000,
+  7 * 24 * 60 * 60_000,
+  30 * 24 * 60 * 60_000,
+  365 * 24 * 60 * 60_000,
+] as const;
+
+// How many times a window that overflowed READ_MAX is halved toward the last
+// window that held too few rows, looking for one that fits.
+const MAX_BISECT = 12;
+
+// Reads the newest `limit` rows. egressList returns rows OLDEST first — with
+// only a limit, it returns the first rows the ledger ever wrote (on a real
+// 12.7.4 install, rows four months old out of 37,000) — so the view reads a
+// recent time window instead, widened until it holds `limit` rows, and keeps
+// the newest of them. A window holding READ_MAX rows was cut off at its OLD
+// end, so it is not used as is: it is narrowed by halving toward the last
+// window known to hold fewer than `limit`, which is complete.
+//
+// If halving never finds a window that fits (thousands of rows inside one
+// step, or one millisecond), the result is the complete smaller window's rows
+// joined to the narrowest overflowing window's. The smaller window's are the
+// newest; the overflow's are only its OLDEST 5,000, so a burst too dense to
+// split shows its earliest rows, not its last. That is the best the
+// oldest-first read allows, and never nothing for a ledger that has rows. `stale` stops a scan a newer load has superseded.
+async function readNewest(
+  client: EgressClientLike,
+  now: number,
+  limit: number,
+  stale: () => boolean,
+): Promise<unknown[]> {
+  // A window holding READ_MAX rows is cut off, so the most rows a complete
+  // window can show is one fewer.
+  const want = Math.min(limit, READ_MAX - 1);
+  const read = async (since: number | undefined): Promise<unknown[]> =>
+    (
+      await client.egressList(
+        since === undefined ? { limit: READ_MAX } : { since, limit: READ_MAX },
+      )
+    ).rows;
+  let small: unknown[] = []; // the widest complete window with < want rows
+  let smallSpan = 0;
+  for (const span of [...LOAD_WINDOWS_MS, Number.POSITIVE_INFINITY]) {
+    // A window reaching back past the epoch is the whole ledger, and the last.
+    const whole = now - span <= 0;
+    const got = await read(whole ? undefined : now - span);
+    if (stale()) return [];
+    if (got.length < READ_MAX && (got.length >= want || whole)) return got;
+    if (got.length < want) {
+      small = got;
+      smallSpan = span;
+      continue;
+    }
+    // Overflow: some window between smallSpan and span holds at least `want`
+    // rows but fewer than READ_MAX.
+    let lo = smallSpan;
+    let hi = whole ? now : span;
+    let overflow = got;
+    for (let i = 0; i < MAX_BISECT; i++) {
+      const mid = Math.floor((lo + hi) / 2);
+      if (mid <= lo || mid >= hi) break;
+      const rowsMid = await read(now - mid);
+      if (stale()) return [];
+      if (rowsMid.length >= READ_MAX) {
+        hi = mid;
+        overflow = rowsMid;
+      } else if (rowsMid.length >= want) return rowsMid;
+      else {
+        lo = mid;
+        small = rowsMid;
+      }
+    }
+    return [...small, ...overflow];
+  }
+  return small;
+}
+
 // Egress ledger viewer. Lists recent rows from client.egressList(), one row per
 // entry (destination.method + relative time, icon by resultStatus). Clicking a
 // row opens its detail via nimbus.openEgressEntry.
@@ -80,9 +165,13 @@ export function createEgressView(deps: {
     if (loadedOnThisConnection) return render();
     const seq = ++loadSeq;
     try {
-      const result = await client.egressList({ limit });
-      // A full load keeps the order the Gateway returned.
-      const parsed: EgressRow[] = parseAll(result.rows, parseEgressRow);
+      const read = await readNewest(client, (deps.now ?? Date.now)(), limit, () => seq !== loadSeq);
+      // Newest first, the order an append keeps. The highest id is the newest
+      // row: ids follow the chain's append order.
+      // The fallback joins two reads that can share rows: keep one per id.
+      const byId = new Map<number, EgressRow>();
+      for (const r of parseAll(read, parseEgressRow)) byId.set(r.id, r);
+      const parsed: EgressRow[] = [...byId.values()].sort((a, b) => b.id - a.id).slice(0, limit);
       if (seq === loadSeq) {
         rows = parsed;
         loadedOnThisConnection = true;

@@ -228,14 +228,22 @@ export function createOpenReference(deps: OpenReferenceDeps): () => Promise<void
       client.itemsResolveRef({ number: n, service: forge.service, repo, type: "pr" }),
     );
     if (r === undefined) return;
+    const forgeUrl = forgeItemUrl({ host: forge.host, service: forge.service, repo }, n);
     if (r.found) {
+      // A placeholder the Gateway indexed with no link (12.7.4 holds PRs as
+      // title "PR #172", url null) still names a PR in a known repository, so
+      // the forge's own address for it is the link to open.
+      const safe = r.match.url === null ? safeExternalUrl(forgeUrl) : undefined;
+      if (safe !== undefined) {
+        await deps.openExternalUrl(safe);
+        return;
+      }
       await openItem(r.match);
       return;
     }
-    await offerBrowser(
-      `No pull request #${n} in the local index for ${repo}.`,
-      forgeItemUrl({ host: forge.host, service: forge.service, repo }, n),
-    );
+    // In the forge's own words: GitLab calls it a merge request, written !n.
+    const what = forge.service === "gitlab" ? `merge request !${n}` : `pull request #${n}`;
+    await offerBrowser(`No ${what} in the local index for ${repo}.`, forgeUrl);
   };
 
   const referenceIn = (editor: TextEditorLike, ctx: ReferenceContext): Reference | undefined => {

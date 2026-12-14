@@ -239,6 +239,10 @@ example snippet into a misleading one. The decisions:
   command does not await, and its assumption — that the first code block
   replaces the whole selection or file — is in the message itself, since a
   non-modal message renders no `detail`.
+- **The real-editor pass** (2026-12-14, Gateway 12.7.4, an Extension
+  Development Host): *Fix* on a selection opened a diff against the real file
+  and wrote nothing to it. Not driven: *Show as diff* on a non-edit preset, a
+  CRLF file, an untitled buffer (`docs/development.md`).
 
 ## Streaming Quick Ask
 
@@ -294,6 +298,10 @@ decisions:
   to the Sessions view is a real-editor check still owed (see
   `docs/development.md`); if it does, it is to be documented here, and
   refreshing the view on `done` as the Ask panel does is a follow-up.
+- **The real-editor pass** (2026-12-14, Gateway 12.7.4): the reply streamed
+  into its tab, and *Cancel* stopped it both before the first token and
+  mid-stream. *Waiting for your approval…* could not be reached: this
+  Gateway's consent requests do not reach the editor, an upstream fault.
 
 ## Open Referenced Item
 
@@ -336,9 +344,20 @@ resolves and opens. The decisions:
   Otherwise *Open in Browser* — for a number, the forge
   page built by `forgeItemUrl` in `src/scm/pr-url.ts` from the compare link's
   host and path rules (GitHub and GitLab only).
+- **A found PR with no link opens the forge page.** Gateway 12.7.4 indexes
+  placeholder PRs — title `PR #172`, `url` null — and *no link to open* was
+  the answer for a PR in the user's own repository (found in the F5 round of
+  2026-12-14). A number resolves only in a repository the remote or the
+  reference itself names, so its `forgeItemUrl` page is opened instead, through
+  the same `safeExternalUrl` check. A URL lookup that finds a linkless item
+  still says so: there is no repository to build a page from.
 - **Ungated.** Nothing reaches a model. `itemsFetch` leaves the machine, but
   only on the user's click and ledgered by the Gateway — the standing of *Sync
   Branch Now*.
+- **The real-editor pass** (2026-12-14, Gateway 12.7.4) opened indexed
+  references, ran *Fetch It Now* to an opened item, and opened a cross-repository
+  reference's forge page through *Open in Browser*. It found the linkless-PR
+  case above.
 
 ## The agent-kit hint
 
@@ -380,6 +399,10 @@ Kit*. The decisions:
   documentation says the `.vscode/mcp.json` "Local harness format" is removed
   in **February 2027**. The check follows whatever the CLI writes; when the CLI
   changes, this check changes with it.
+- **The real-editor pass** (2026-12-14, Gateway 12.7.4): the hint showed,
+  *Open in Terminal* typed the command into a `Nimbus` terminal without running
+  it, and *Check Agent Kit* reported the state. Not driven: where the terminal
+  opens in a remote window.
 
 ## The Ask Nimbus lens
 
@@ -427,6 +450,8 @@ decisions:
   have thrown on exactly the override it exists for.
 - **No new outbound path.** Attaching sends nothing; Send is Ask's, which
   records rather than prompts because its chips show exactly what is sent.
+- **The real-editor pass** (2026-12-14, Gateway 12.7.4): a lens click attached
+  the right function's lines.
 
 ## Faster attaching
 
@@ -443,7 +468,11 @@ parser and checks in `drop.ts`. The decisions:
   key from the set currently on screen still attaches while a newer query is in
   flight, but a key from a superseded set, or a malformed one (`/^m\d+:\d+$/`),
   attaches nothing — the context panel's `<section>:<index>` pattern. The webview additionally drops
-  results older than the last one rendered.
+  results older than the last one rendered. Two other shapes were rejected:
+  `@` opening the existing Quick Pick (it steals focus mid-sentence), and
+  shipping the whole file list to the webview once to filter there (it goes
+  stale, still needs a round trip for index hits, and puts every workspace path
+  into the webview).
 - **`attachFilePath` is the picker's path too.** Its `realpath` containment (root
   and target, so a symlink leading out of the workspace is refused) and the
   secret rule (a link is refused when the secret-shapedness of its own name and
@@ -466,6 +495,10 @@ parser and checks in `drop.ts`. The decisions:
   clearing it on `reset` would erase the fresh one. `reset` does close the
   dropdown, and fences off every mention query posted so far, so a late answer
   cannot render into the new conversation.
+- **The first row starts highlighted.** The spec had none highlighted, so
+  Enter did nothing until ↓ was pressed; the F5 round of 2026-12-14 found that
+  reads as broken, and most mention menus preselect. Enter or Tab now takes the
+  first row at once; Esc closes the list, after which Enter is a newline.
 - **Enter during IME composition is left to the composition**, so confirming a
   candidate never also picks a dropdown row.
 - **Drag handlers act only on uri-list drags.** `dragover`/`drop` call
@@ -485,11 +518,15 @@ parser and checks in `drop.ts`. The decisions:
   real-editor round (see `docs/development.md`) and the hint text follows.
 - **No new outbound path.** Attaching sends nothing; Send is Ask's own, under its
   recording, and nothing here calls `agentInvoke` or `askStream`.
+- **The real-editor pass** (2026-12-14, Gateway 12.7.4) drove the `@` dropdown,
+  the suggested chip and Search's *Attach to Ask*, and found the unhighlighted
+  first row above. The drop from the Explorer was not driven, so the Shift
+  question is still open.
 
 ## Search: preview, filters and history
 
 The decisions, in the order a query meets them (the design is
-`docs/superpowers/specs/2026-12-13-search-preview-filters-design.md`). Two
+`git show 67f132c:docs/superpowers/specs/2026-12-13-search-preview-filters-design.md`). Two
 read-only RPCs are called, `searchRanked` and, for the Service… facet,
 `connectorListStatus`; nothing reaches a model.
 
@@ -538,7 +575,10 @@ read-only RPCs are called, `searchRanked` and, for the Service… facet,
   `.txt` plain text: the content is index data and is never rendered as Markdown
   or HTML, and `renderSearchPreview` strips control characters and shows a URL
   only if `safeExternalUrl` accepts it. The preview toggle is `globalState`
-  `nimbus.search.preview`.
+  `nimbus.search.preview`. Rejected: a tab per item (it litters tabs when
+  preview editors are off, and a key holding `?` or `#` truncates in
+  `Uri.parse`), a second webview kept in step with the Quick Pick for plain
+  text, and opening beside, which re-lays out the window on every search.
 - **Closing.** The tab closes whenever the picker hides — Esc, focus loss, or
   an accepted hit — except for the Filter round trip. Leaving it for VS Code's
   preview-tab rule to replace was rejected: a hit with an https URL or no source
@@ -555,6 +595,9 @@ read-only RPCs are called, `searchRanked` and, for the Service… facet,
   `QuickPickItem.kind` is numeric (separators), so the discriminator could not
   be `kind`. The Attach Context picker's discriminator was renamed to `pickKind`
   in the same change for the same reason.
+- **The real-editor pass** (2026-12-14, Gateway 12.7.4) drove the filter tokens
+  and button, the preview following the highlight with the picker still open,
+  a saved search and *Attach to Ask*.
 
 ## Index view: filters and paging
 
@@ -607,6 +650,11 @@ egress gate.
   palette entries for Clear and *Load More Index Items*. Service-group and leaf
   rows carry stable ids (`index:svc:<service>`, `index:item:<id>`), so a *Load
   more* keeps expansion and focus.
+- **Rejected:** the filter shown only as `TreeView.description`, which cannot
+  be clicked where a first row can; and Next/Previous pages, since a tree is
+  for scanning.
+- **The real-editor pass** (2026-12-14, Gateway 12.7.4) drove *Load more* and
+  *Filter Index…*.
 
 ## Sessions: name, pin, search, export, clear
 
@@ -656,10 +704,26 @@ for the same reason `searchRanked` does not.
   which rejects on a severed connection, so a rejection is logged and the
   reset run again (the reply is already dropped, so the second pass has nothing
   to cancel) rather than leaving the cleared session current.
-  A new chat's first reply has no stored session id until its `done` lands,
-  so "no current session" can still be a session in the making: while a reply
-  is streaming, a clear with nothing current (or, for *Clear All*, a current
-  id the list does not hold) resets too. And closing the chat panel stops a
+  **The extension mints the session id.** Gateway 12.7.4 answers a streamed
+  Ask with `done.sessionId` `""` and records a session only for an id the
+  client passes, so a chat that waited for the Gateway to assign one never had
+  a session at all: the Sessions view stayed empty and resume had nothing to
+  resume (found in the F5 round of 2026-12-14). `createChatController` now
+  sends every turn with a session id — the stored one, or for a conversation's
+  first turn a fresh `randomUUID()` (`newSessionId`, injectable for tests) —
+  and stores a minted id as soon as the request is out. That write is issued
+  synchronously and not awaited: `start()` must not suspend between taking the
+  stream and consuming it, or a *Stop* in that gap would leave it reading a
+  stream it no longer owns, and a later `clear()` or `set()` from *New
+  Conversation* or a resume is issued after it and so wins. A failed write is
+  logged, not shown — it costs the session link, not the reply. A non-empty
+  `done.sessionId` still replaces it, for a Gateway that does assign one.
+  Every turn's end fires `onTurnEnded`, which refreshes the Sessions view: a
+  turn can create a session, and nothing else tells the view. The
+  first turn's id is therefore current before its reply lands; a clear while
+  a reply is streaming with nothing current (or, for *Clear All*, a current id
+  the list does not hold) still resets too, for the moment before the id is
+  stored. And closing the chat panel stops a
   reply in flight, since a reply nobody can see must not later rewrite the
   stored session. Opening the session the panel already shows — a row, or a
   search hit — only reveals the panel, because a resume would cancel a reply
@@ -674,6 +738,17 @@ for the same reason `searchRanked` does not.
   then the Gateway's order, so an older ordering cannot bury a pin; the palette
   Quick Pick uses the same labels and order. Every command can prompt for its
   target, so all seven stay palette-visible while connected.
+- **Rejected:** a session detail webview (a second webview for five buttons),
+  a save dialog for export (more surface, no gain), and filtering the
+  transcript client-side for search (`sessionRecall` is the Gateway's semantic
+  search, and transcripts are paged).
+- **The real-editor pass** (2026-12-14, Gateway 12.7.4) drove rename, pin,
+  search, *Clear All* keeping a pin, and clear, and found that a chat made no
+  session (the minted id above). It also found that the Gateway stores a
+  streamed reply empty: `done.reply` is `""` and `getSessionTranscript` returns
+  no turns, so *Export Session Transcript* says the session is empty and a
+  resumed session shows *No messages to show* rather than a blank
+  conversation. That is upstream; the extension only says so.
 
 ## The `src/scm/` seam
 
@@ -841,7 +916,10 @@ trusted-domain prompt); *Always send* skipping the next preview; and a
 checkout while the model worked leaving the button on the drafted branch. It
 found one defect, the fork-remote pre-selection above. Not driven: a
 Bitbucket remote, and whether GitHub's three-part fork head resolves on a real
-fork.
+fork. Nor, in the round of 2026-12-14, whether a GitLab fork's merge request
+lands on the right target project; and a Bitbucket fork stays *Copy* only, no
+documented cross-repository `dest` form having been found when re-checked that
+day.
 
 ## The `src/context/` cadence
 
@@ -929,7 +1007,15 @@ dropped:
   the index under this repository's root, a symlink into one included. A secret
   or unresolvable file is listed with no action and never falls back to its
   link; an item with no file opens `canonicalUrl ?? url`. `excerptStartLine` is
-  read as one-based. When every hit was dropped, the empty text says the
+  read as one-based, and it is where the index's excerpt **starts**, not the
+  symbol: on a real 12.7.4 index (measured 2026-12-14), 370 of 515 symbols in
+  this repository sit exactly 6 lines below it, and those near a file's top
+  fewer. So a code row carries its symbol's name too, and the click lands on
+  the first whole-word occurrence of it within 12 lines below that start
+  (`symbolLine`). A file edited since indexing can move it further: then the
+  declaration of that name nearest the start, anywhere in the file
+  (`function`, `class`, `const`, `type`, … followed by it — never a mere call
+  or import), and failing that the start itself. When every hit was dropped, the empty text says the
   related items are in another checkout or repository rather than that nothing
   is related — in a window opened on a worktree, whose items the index files
   under the main repository, that is the common case. The cache key carries the repository root, since two
@@ -961,7 +1047,11 @@ dropped:
   read `PR #150 · 8 comments left · CI ✓` beside the view's *8 of 8 left*, and
   marking a thread handled or unhandled moved it to 7 and back with no editor
   change — the one trigger no unit test covers. It found the untracked-only
-  message above. Not driven: a multi-root window.
+  message above. Not driven: a multi-root window. The second round of rows
+  (History, Related, Sources) was driven on 2026-12-14 against Gateway 12.7.4:
+  a Related code row opened its file at the symbol, once `symbolLine` above
+  fixed it landing on the excerpt's start, and a Sources row revealed its own
+  connector.
 - **Height is VS Code's decision, not the manifest's.** `initialSize` and
   `visibility: "collapsed"` were added and measured inert on clean
   `--user-data-dir` profiles, then reverted: a webview view placed first in its
@@ -1259,6 +1349,16 @@ unreadable (the `looksBinary` read above).
 Still not driven: GitLab and Bitbucket remotes, whose `metadata.repo` forms are
 unconfirmed against a live index.
 
+The Phase 1 polish (the draft label, handled marks as entry-id sets, the
+unsaved-edit drift note) was driven on 2026-12-14 against Gateway 12.7.4: a
+non-draft PR showed no draft label, marking a thread handled took the count
+from *5 of 5 left* to *4 of 5*, and an unsaved edit put *may have moved* on the
+walkthrough card. Two shapes were rejected for it: asking for `draft` on
+`RefCandidate` (a client release for one word), and tightening the handled
+timestamp rule instead of storing ids (the client exposes no per-entry index
+time, and no timestamp closes the render-to-click race). Not driven: a draft
+converted to ready, and a new reply re-opening a handled thread.
+
 ## Trust you can see
 
 The rest of the record a cautious user wants in the editor rather than the
@@ -1290,7 +1390,22 @@ troubleshooter that hangs on the half-broken Gateway it is opened for.
 - **The view holds its rows.** `src/sidebar/egress-view.ts` keeps the rows it
   last showed and a monotonic `loadSeq`, bumped by every refresh, connection
   change and fetch; a stale fetch is discarded. A refresh is a full
-  `egressList { limit: 200 }`. `appendLatest` does nothing until the view has
+  load of the **newest** 200 rows. `egressList` returns rows oldest first, so
+  `{ limit: 200 }` alone returned the ledger's first 200 rows — on a real
+  12.7.4 install, four months old out of 37,000, which also made every append
+  read come back full and reload (found in the F5 round of 2026-12-14).
+  `readNewest` reads `{ since: now − window, limit: 5,000 }` over widening
+  windows (5 min, 1 h, 1 d, 7 d, 30 d, 365 d, then the whole ledger, and a
+  window reaching past the epoch is the whole ledger) until one holds 200
+  rows, and keeps the 200 highest ids. A window that comes back at the
+  5,000-row cap was cut off at its *old* end, so it is never shown as is: it is
+  halved toward the last window that held too few, up to 12 times, until one
+  fits. If none does (thousands of rows inside one step, or one millisecond),
+  the narrowest overflowing window's rows are joined to the complete smaller
+  window's: the smaller window's newest rows show, but of a burst too dense to
+  split only its oldest 5,000 come back, the most an oldest-first read allows.
+  Never an empty view for a ledger with rows. The limit is clamped to 4,999, the most a complete window can
+  hold, and a load superseded by a refresh stops reading. `appendLatest` does nothing until the view has
   loaded on this connection (a view nobody opened costs no reads), reloads in
   full when its cache is empty, and otherwise reads `egressList { since:
   max(0, newest − 5,000 ms), limit: 200 }`, merges by `id`, sorts by **`id`
@@ -1461,6 +1576,14 @@ The connection troubleshooter's modal carries the index's health as its
   *Find related* — the empty row reads *No results — "Nimbus: Troubleshoot
   Connection" shows the index's health.* Every other empty state keeps its
   text.
+
+### The real-editor pass
+
+The trust surfaces were driven on 2026-12-14 against Gateway 12.7.4: *Show
+Approval History…*, *Show Tool Calls…*, *Verify Audit Chain*, the
+troubleshooter's index health, and the Egress view showing the newest rows and
+appending live. It found the oldest-first `egressList` read described under
+*The view holds its rows*.
 
 ## Conventions
 

@@ -501,6 +501,69 @@ describe("Open Referenced Item: a pull request number", () => {
     expect(h.opened).toEqual(["https://github.com/o/r/pull/12"]);
   });
 
+  test("a found PR with no link opens the forge URL the reference names", async () => {
+    // Gateway 12.7.4 holds placeholder PRs: title "PR #172", url null.
+    const client = fakeClient({
+      itemsResolveRef: vi.fn(async () => ({
+        found: true as const,
+        match: {
+          id: "p",
+          service: "github",
+          type: "pr",
+          title: "PR #172",
+          url: null,
+          modified_at: 1,
+        },
+        candidates: [],
+      })),
+    });
+    const h = harness({
+      client,
+      editor: editor({ line: "// see #172", character: 8 }),
+      forge: GITHUB,
+    });
+    await h.run();
+    expect(h.info).toEqual([]);
+    expect(h.opened).toEqual(["https://github.com/o/r/pull/172"]);
+  });
+
+  test("a linkless PR from a cross-repo reference opens that repo's page", async () => {
+    const client = fakeClient({
+      itemsResolveRef: vi.fn(async () => ({
+        found: true as const,
+        match: {
+          id: "p",
+          service: "github",
+          type: "pr",
+          title: "PR #3",
+          url: null,
+          modified_at: 1,
+        },
+        candidates: [],
+      })),
+    });
+    const h = harness({
+      client,
+      editor: editor({ line: "// see other/thing#3", character: 10 }),
+      forge: GITHUB,
+    });
+    await h.run();
+    expect(h.opened).toEqual(["https://github.com/other/thing/pull/3"]);
+  });
+
+  test("not found on GitLab says merge request !n, and offers its page", async () => {
+    const h = harness({
+      editor: editor({ line: "// Fixed in !12 last week.", character: 12 }),
+      forge: GITLAB,
+      infoClicks: ["Open in Browser"],
+    });
+    await h.run();
+    expect(h.info).toEqual([
+      { msg: "No merge request !12 in the local index for g/sub/r.", items: ["Open in Browser"] },
+    ]);
+    expect(h.opened).toEqual(["https://gitlab.com/g/sub/r/-/merge_requests/12"]);
+  });
+
   test("not found names the repo and offers the forge URL", async () => {
     const h = harness({
       editor: editor({ line: "Refs: GH-7", character: 7 }),
