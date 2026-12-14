@@ -1,4 +1,5 @@
 import { BRIEF_CATALOG, type BriefId, type BriefSpec } from "../briefs/catalog.js";
+import { isGlossaryTerm } from "../briefs/params.js";
 import { isValidRef } from "./protocol.js";
 import type { ContextSnapshot } from "./snapshot.js";
 
@@ -35,8 +36,18 @@ function offerFor(spec: BriefSpec, snapshot: ContextSnapshot): Offer | undefined
       // Bare: the command works the repo-relative path out itself, and a
       // workspace-relative one from here would be the wrong path to send.
       return snapshot.path === undefined ? undefined : base;
+    case "service":
+    // Bare: the services come from the catalog, which resolves after the
+    // panel's offers do, so no service can be pre-filled in time. The command
+    // shows its own picker.
     case "none":
       return base;
+    case "term": {
+      // The snapshot's selection is clamped, trimmed text; it pre-fills only
+      // when it is a term the Gateway accepts, else the command asks itself.
+      const term = snapshot.selection?.trim();
+      return term !== undefined && isGlossaryTerm(term) ? { ...base, args: [{ term }] } : base;
+    }
     case "prompted": {
       // Prompted briefs ask for a resource ref or a ref plus namespace, neither
       // of which is an editor path. Safe to deploy? is the exception: its ref

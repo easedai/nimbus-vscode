@@ -3,12 +3,15 @@ import { describe, expect, test } from "vitest";
 import { BRIEF_CATALOG, type BriefId, briefSpec, needsEditor } from "../../src/briefs/catalog.js";
 
 describe("brief catalog", () => {
-  test("carries all seven briefs", () => {
+  test("carries all ten briefs", () => {
     expect(BRIEF_CATALOG.map((b) => b.id)).toEqual([
       "why",
       "ghost",
       "conflicts",
       "ownership",
+      "decisions",
+      "glossary",
+      "changelog",
       "huddle",
       "janitor",
       "preflight",
@@ -40,6 +43,13 @@ describe("brief catalog", () => {
     expect(briefSpec("why").label).toBe("Why is this here?");
     expect(briefSpec("ghost").label).toBe("Who knew this code?");
     expect(briefSpec("conflicts").label).toBe("Who else is touching this?");
+    expect(briefSpec("decisions").label).toBe("Decisions here");
+    expect(briefSpec("changelog").label).toBe("What changed lately?");
+    expect(briefSpec("decisions").iconId).toBe("law");
+    expect(briefSpec("changelog").iconId).toBe("history");
+    expect(briefSpec("glossary").label).toBe("What does this mean?");
+    expect(briefSpec("glossary").iconId).toBe("book");
+    expect(briefSpec("glossary").context).toBe("term");
     expect(briefSpec("huddle").label).toBe("Team huddle");
     expect(briefSpec("janitor").label).toBe("Is this idle?");
     expect(briefSpec("preflight").label).toBe("Safe to deploy?");
@@ -51,6 +61,8 @@ describe("brief catalog", () => {
     expect(briefSpec("conflicts").context).toBe("file");
     expect(briefSpec("ownership").context).toBe("repoFile");
     expect(briefSpec("ownership").label).toBe("Who owns this?");
+    expect(briefSpec("decisions").context).toBe("service");
+    expect(briefSpec("changelog").context).toBe("service");
     expect(briefSpec("huddle").context).toBe("none");
     expect(briefSpec("janitor").context).toBe("prompted");
     expect(briefSpec("preflight").context).toBe("prompted");

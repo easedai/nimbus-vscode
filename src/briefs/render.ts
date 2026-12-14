@@ -1,6 +1,9 @@
 import type {
+  ChangelogBrief,
   ConflictBrief,
+  DecisionsBrief,
   GhostBrief,
+  GlossaryBrief,
   HuddleBrief,
   JanitorBrief,
   OwnershipBrief,
@@ -8,6 +11,7 @@ import type {
   WhyBrief,
 } from "@nimbus-dev/client";
 
+import { safeExternalUrl } from "../branch/safety.js";
 import { escapeInline, inlineCode } from "../markdown-text.js";
 import { formatRelativeTime } from "../sidebar/relative-time.js";
 
@@ -262,4 +266,174 @@ export function renderOwnership(brief: OwnershipBrief): string {
     `_Coverage: ${c.rootsCovered} of ${c.rootsTotal} roots, ${c.filesCovered} files, ${c.servicesBound} services bound._`,
   );
   return `Who owns this:\n\n${sections.join("\n\n")}${gapsFooter(brief)}`;
+}
+
+type DecisionEntry = DecisionsBrief["entries"][number];
+
+// Decision text is extracted from third-party content (PRs, ADRs, chat), so it
+// is escaped, and only an http(s) evidence URL becomes a link.
+function evidenceLink(e: DecisionEntry["evidence"][number]): string {
+  const label = escapeInline(e.label);
+  const url = safeExternalUrl(e.url);
+  return url === undefined ? label : `[${label}](${url})`;
+}
+
+function decisionBlock(e: DecisionEntry, now: number): string {
+  const lines = [
+    `- **${escapeInline(e.statement)}** — ${Math.round(e.confidence * 100)}% confidence, ${formatRelativeTime(now, e.decidedAt)}${e.hasAdr ? ", has an ADR" : ""}`,
+  ];
+  if (e.rationale !== null && e.rationale.length > 0) {
+    lines.push(`  - Why: ${escapeInline(e.rationale)}`);
+  }
+  if (e.alternatives.length > 0) {
+    lines.push(`  - Alternatives: ${e.alternatives.map((a) => escapeInline(a)).join("; ")}`);
+  }
+  if (e.evidence.length > 0) {
+    lines.push(`  - Evidence: ${e.evidence.map((ev) => evidenceLink(ev)).join(", ")}`);
+  }
+  return lines.join("\n");
+}
+
+export function renderDecisions(brief: DecisionsBrief, now: number): string {
+  const scope =
+    brief.query.service === null
+      ? "all services"
+      : `service \`${escapeInline(brief.query.service)}\``;
+  const s = brief.stats;
+  const stats = `_${plural(s.total, "decision")} known (${s.extracted} extracted, ${s.pending} pending, ${s.vetoed} vetoed)._`;
+  const body =
+    brief.entries.length === 0
+      ? `No decisions found for ${scope}.`
+      : brief.entries.map((e) => decisionBlock(e, now)).join("\n");
+  return `Decisions for ${scope}:\n\n${body}\n\n${stats}${gapsFooter(brief)}`;
+}
+
+type GlossaryEntryRow = GlossaryBrief["entries"][number];
+
+function glossaryEntry(e: GlossaryEntryRow, full: boolean): string {
+  const head = `- **${escapeInline(e.term)}** — in ${plural(e.docFreq, "document")}, across ${plural(e.serviceSpread, "service")}`;
+  const lines = [head];
+  lines.push(
+    e.definition === null || e.definition.length === 0
+      ? "  - No definition yet."
+      : `  - ${escapeInline(e.definition)}${e.definitionSource === null ? "" : ` _(${escapeInline(e.definitionSource)})_`}`,
+  );
+  if (full) {
+    if (e.synonyms.length > 0) {
+      lines.push(`  - Also called: ${e.synonyms.map((s) => escapeInline(s)).join(", ")}`);
+    }
+    if (e.nearMisses.length > 0) {
+      lines.push(
+        `  - Not to be confused with: ${e.nearMisses.map((s) => escapeInline(s)).join(", ")}`,
+      );
+    }
+    if (e.topSources.length > 0) {
+      const links = e.topSources.map((s) => {
+        const url = safeExternalUrl(s.url);
+        const title = escapeInline(s.title);
+        return url === undefined ? title : `[${title}](${url})`;
+      });
+      lines.push(`  - Sources: ${links.join(", ")}`);
+    }
+  }
+  return lines.join("\n");
+}
+
+function glossaryStats(brief: GlossaryBrief): string {
+  const s = brief.stats;
+  const parts = [`${s.total} known`];
+  if (s.hidden !== undefined) parts.push(`${s.hidden} hidden`);
+  parts.push(`${s.manual} manual`);
+  if (s.agent !== undefined) parts.push(`${s.agent} agent-captured`);
+  parts.push(`${s.pending} pending`, `${s.vetoed} vetoed`);
+  return `_Glossary: ${parts.join(", ")}._`;
+}
+
+export function renderGlossary(brief: GlossaryBrief): string {
+  const stats = glossaryStats(brief);
+  const term = brief.query.term === null ? undefined : escapeInline(brief.query.term);
+  let body: string;
+  if (brief.mode === "miss") {
+    const suggestions =
+      brief.suggestions.length === 0
+        ? ""
+        : `\n\nDid you mean:\n${brief.suggestions.map((s) => `- ${escapeInline(s)}`).join("\n")}`;
+    body = `**${term ?? "That term"}** is not in the glossary.${suggestions}`;
+  } else if (brief.mode === "term") {
+    const via = brief.matchedVia === "synonym" ? " _(matched as a synonym)_" : "";
+    body =
+      brief.entries.length === 0
+        ? `**${term ?? "That term"}** is not in the glossary.`
+        : `${via === "" ? "" : `Matched${via}.\n\n`}${brief.entries.map((e) => glossaryEntry(e, true)).join("\n")}`;
+  } else {
+    body =
+      brief.entries.length === 0
+        ? "The glossary is empty."
+        : `Glossary terms:\n\n${brief.entries.map((e) => glossaryEntry(e, false)).join("\n")}`;
+  }
+  return `${body}\n\n${stats}${gapsFooter(brief)}`;
+}
+
+type ChangelogRow = ChangelogBrief["mergedPrs"][number];
+
+function changelogLane(
+  heading: string,
+  noun: string,
+  suffix: string,
+  rows: readonly ChangelogRow[],
+  total: number,
+  now: number,
+): string {
+  // The suffix follows the pluralised noun: "2 incidents opened", not "2 incident openeds".
+  const counted = `${plural(total, noun)}${suffix}`;
+  const count = rows.length === total ? counted : `${counted} (showing ${rows.length})`;
+  if (rows.length === 0 && total === 0) return `### ${heading}\n_None in this window._`;
+  const lines = rows.map((r) => {
+    const url = safeExternalUrl(r.url);
+    const title = escapeInline(r.title);
+    const label = url === undefined ? title : `[${title}](${url})`;
+    return `- ${label} — ${escapeInline(r.service)}, ${formatRelativeTime(now, r.atMs)}`;
+  });
+  return `### ${heading}\n${count}\n${lines.join("\n")}`.trimEnd();
+}
+
+export function renderChangelog(brief: ChangelogBrief, now: number): string {
+  const scope =
+    brief.query.service === null
+      ? "all services"
+      : `service \`${escapeInline(brief.query.service)}\``;
+  const c = brief.counts;
+  const lanes = [
+    changelogLane("Merged PRs", "merged PR", "", brief.mergedPrs, c.mergedPrs, now),
+    changelogLane("Deployments", "deployment", "", brief.deployments, c.deployments, now),
+    changelogLane(
+      "Incidents opened",
+      "incident",
+      " opened",
+      brief.incidentsOpened,
+      c.incidentsOpened,
+      now,
+    ),
+    changelogLane(
+      "Incidents resolved",
+      "incident",
+      " resolved",
+      brief.incidentsResolved,
+      c.incidentsResolved,
+      now,
+    ),
+  ];
+  const notes: string[] = [];
+  if (brief.nonGithubMergedPrs > 0) {
+    notes.push(
+      `${plural(brief.nonGithubMergedPrs, "merged PR")} on a forge that records no merge time are not counted`,
+    );
+  }
+  if (brief.indexTimedCount > 0) {
+    notes.push(
+      `${brief.indexTimedCount} ${brief.indexTimedCount === 1 ? "entry" : "entries"} dated by when the index last wrote it, which can sit in the wrong window`,
+    );
+  }
+  const footer = notes.length === 0 ? "" : `\n\n_${notes.join("; ")}._`;
+  return `What changed lately in ${scope}:\n\n${lanes.join("\n\n")}${footer}${gapsFooter(brief)}`;
 }

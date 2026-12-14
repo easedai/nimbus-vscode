@@ -1,12 +1,18 @@
 import type {
   CatchupBrief,
   CatchupParams,
+  ChangelogBrief,
+  ChangelogParams,
   ConflictBrief,
   ConflictsParams,
+  DecisionsBrief,
+  DecisionsParams,
   ExpertBrief,
   ExpertParams,
   GhostBrief,
   GhostParams,
+  GlossaryBrief,
+  GlossaryParams,
   HuddleBrief,
   HuddleParams,
   ImpactBrief,
@@ -224,6 +230,9 @@ export interface RawBriefClient {
   agentsJanitor(p: JanitorParams, o?: { timeoutMs?: number }): Promise<JanitorBrief>;
   agentsPreflight(p: PreflightParams, o?: { timeoutMs?: number }): Promise<PreflightBrief>;
   agentsOwnership(p: OwnershipParams, o?: { timeoutMs?: number }): Promise<OwnershipBrief>;
+  agentsDecisions(p: DecisionsParams, o?: { timeoutMs?: number }): Promise<DecisionsBrief>;
+  agentsGlossary(p: GlossaryParams, o?: { timeoutMs?: number }): Promise<GlossaryBrief>;
+  agentsChangelog(p: ChangelogParams, o?: { timeoutMs?: number }): Promise<ChangelogBrief>;
 }
 
 /** A brief call that has already passed the gate. Throws EgressCancelled if not. */
@@ -237,6 +246,9 @@ export interface GatedBriefs {
   janitor: GatedBrief<JanitorParams, JanitorBrief>;
   preflight: GatedBrief<PreflightParams, PreflightBrief>;
   ownership: GatedBrief<OwnershipParams, OwnershipBrief>;
+  decisions: GatedBrief<DecisionsParams, DecisionsBrief>;
+  glossary: GatedBrief<GlossaryParams, GlossaryBrief>;
+  changelog: GatedBrief<ChangelogParams, ChangelogBrief>;
 }
 
 export function gateRawBriefs(
@@ -269,6 +281,12 @@ export function gateRawBriefs(
       run((q: PreflightParams) => client.agentsPreflight(q), p, meta, title),
     ownership: (p, meta, title) =>
       run((q: OwnershipParams) => client.agentsOwnership(q), p, meta, title),
+    decisions: (p, meta, title) =>
+      run((q: DecisionsParams) => client.agentsDecisions(q), p, meta, title),
+    glossary: (p, meta, title) =>
+      run((q: GlossaryParams) => client.agentsGlossary(q), p, meta, title),
+    changelog: (p, meta, title) =>
+      run((q: ChangelogParams) => client.agentsChangelog(q), p, meta, title),
   };
 }
 

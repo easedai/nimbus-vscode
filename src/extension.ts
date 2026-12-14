@@ -10,6 +10,7 @@ import {
   type HitlRequest,
   isJsonRpcError,
   type NimbusClient,
+  type ServiceView,
 } from "@nimbus-dev/client";
 import * as vscode from "vscode";
 import { createAgentKit, type McpJsonRead } from "./agent-kit-commands.js";
@@ -76,7 +77,7 @@ import { describeOutcome } from "./connectors/outcome.js";
 import { createConnectorRevealer } from "./connectors/reveal.js";
 import { isUnconfigured } from "./connectors/rows.js";
 import { createDebouncer } from "./context/debounce.js";
-import { parsePreflightPrefill } from "./context/protocol.js";
+import { parsePreflightPrefill, parseServiceArg, parseTermArg } from "./context/protocol.js";
 import { registerContextView } from "./context/real-context-view.js";
 import { DIAGNOSTIC_COMMANDS, diagnosticActionsFor } from "./diagnostics/actions.js";
 import { createDiagnosticCommands } from "./diagnostics/commands.js";
@@ -99,6 +100,10 @@ import {
 import { droppedRoots } from "./egress/leak-check.js";
 import { renderFullEgress } from "./egress/preflight.js";
 import { createPreflightSkipStore } from "./egress/skip-store.js";
+import { showFlags } from "./flags/commands.js";
+import { createFlagHover } from "./flags/flag-hover.js";
+import { createFlagsCache } from "./flags/flags-cache.js";
+import { registerFlagsHover } from "./flags/real-flags-hover.js";
 import { createModalSurface } from "./hitl/hitl-modal.js";
 import { createHitlRouter, type HitlDecision } from "./hitl/hitl-router.js";
 import { createToastSurface } from "./hitl/hitl-toast.js";
@@ -1451,12 +1456,18 @@ export function activateWithDeps(
     now: () => Date.now(),
     log,
   });
+  const flagsCache = createFlagsCache({
+    client: servicesClient,
+    now: () => Date.now(),
+    log,
+  });
   // Your branch's Deploy check group, from the catalog; its last-known lists
   // are dropped with the caches so a new Gateway never shows the old one's.
   const declaredServices = createDeclaredServices({ catalog: catalogCache });
   dropServiceCaches = (): void => {
     catalogCache.clear();
     deployCheckCache.clear();
+    flagsCache.clear();
     declaredServices.clear();
   };
 
@@ -1985,6 +1996,28 @@ export function activateWithDeps(
     return editor?.document.uri.scheme === "file" ? editor : undefined;
   };
 
+  // The catalog behind the service pickers (the per-service briefs and Show
+  // Feature Flags): the active file's repository's services, then every one.
+  // Never rejects. undefined — only *All services* / *All flags* offered — when
+  // disconnected, on an older Gateway with no catalog (`unsupported`), when the
+  // read failed, or when the catalog is empty.
+  const servicePickCatalog = async (): Promise<
+    { repo: readonly ServiceView[]; all: readonly ServiceView[] } | undefined
+  > => {
+    try {
+      const read = await catalogCache.get();
+      if (read.kind !== "ok") return undefined; // disconnected, unsupported or failed
+      const all = read.read.services;
+      if (all.length === 0) return undefined;
+      const editor = activeFileEditor();
+      const forge = editor === undefined ? undefined : await forgeForPath(editor.document.fileName);
+      return { repo: forge === undefined ? [] : servicesForRepo(all, repoUrn(forge)), all };
+    } catch (e) {
+      log.debug(`service picker catalog failed: ${errMsg(e)}`);
+      return undefined;
+    }
+  };
+
   const briefCommands = createBriefCommands({
     briefs: () => {
       const client = nimbus();
@@ -1997,6 +2030,13 @@ export function activateWithDeps(
       const repo = repoContaining(api?.repositories() ?? [], fileName);
       return repo === undefined ? undefined : toRelativeRef(fileName, [repo.rootPath]);
     },
+    wordAtCursor: () => {
+      const editor = vscode.window.activeTextEditor;
+      if (editor === undefined) return undefined;
+      const range = editor.document.getWordRangeAtPosition(editor.selection.active);
+      return range === undefined ? undefined : editor.document.getText(range);
+    },
+    services: servicePickCatalog,
     now: () => Date.now(),
     openReadonly: openReadonlyJson,
     namespaces: briefNamespaces,
@@ -2029,6 +2069,36 @@ export function activateWithDeps(
     openReadonly: openReadonlyJson,
     withCancellableProgress: runWithCancellableProgress,
     window: deps.window,
+    log,
+  });
+
+  // The flag hover: local-index reads only (flags.list, flags.show), no model,
+  // so outside the egress gate. A hover may wait, so a cold catalog is awaited.
+  const flagHover = createFlagHover({
+    enabled: () => settings.showFlagHover(),
+    servicesFor: async (absPath) => {
+      const forge = forgeInRepos(branchGit?.repositories() ?? [], absPath);
+      if (forge === undefined) return [];
+      const cached = catalogCache.peek();
+      let services = cached?.services;
+      if (services === undefined) {
+        const r = await catalogCache.get();
+        if (r.kind !== "ok") return [];
+        services = r.read.services;
+      }
+      return servicesForRepo(services, repoUrn(forge))
+        .filter((s) => s.declared)
+        .map((s) => s.id);
+    },
+    flags: flagsCache,
+    show: async (key) => {
+      const client = nimbus();
+      if (client === undefined) throw new Error("Nimbus: not connected to the Gateway.");
+      return await client.flagsShow(key);
+    },
+    safeUrl: safeExternalUrl,
+    settle: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+    now: () => Date.now(),
     log,
   });
 
@@ -2072,6 +2142,7 @@ export function activateWithDeps(
   // The review card, registered before the blame hover. Each holds the line
   // alone: blame is suppressed exactly where the card answers.
   ctx.subscriptions.push(
+    registerFlagsHover({ hover: flagHover }),
     (deps.registerBranchHover ?? registerBranchHover)((absPath, line0) =>
       walk.card(absPath, line0),
     ),
@@ -2291,6 +2362,19 @@ export function activateWithDeps(
       deploy: deployCheckCache,
       open: openReadonlyJson,
       message: (text) => void deps.window.showInformationMessage(text, {}),
+      safeUrl: safeExternalUrl,
+    }),
+  );
+  register("nimbus.showFlags", () =>
+    showFlags({
+      client: () => nimbus(),
+      services: servicePickCatalog,
+      window: {
+        showQuickPick: (items, options) => deps.window.showQuickPick(items, options),
+        showErrorMessage: (m) => deps.window.showErrorMessage(m),
+        showInformationMessage: (m) => deps.window.showInformationMessage(m, {}),
+      },
+      open: openReadonlyJson,
       safeUrl: safeExternalUrl,
     }),
   );
@@ -3874,6 +3958,11 @@ export function activateWithDeps(
   register("nimbus.brief.ghost", (args) => briefCommands.ghost(briefArgs(args)));
   register("nimbus.brief.ownership", () => briefCommands.ownership());
   register("nimbus.brief.conflicts", (args) => briefCommands.conflicts(briefArgs(args)));
+  // Any extension or keybinding can call these, so the argument is validated
+  // here too; anything invalid is dropped and the command shows its picker.
+  register("nimbus.brief.decisions", (arg) => briefCommands.decisions(parseServiceArg(arg)));
+  register("nimbus.brief.changelog", (arg) => briefCommands.changelog(parseServiceArg(arg)));
+  register("nimbus.brief.glossary", (arg) => briefCommands.glossary(parseTermArg(arg)));
   register("nimbus.brief.huddle", () => briefCommands.huddle());
   register("nimbus.brief.janitor", () => briefCommands.janitor());
   // Any extension or keybinding can call this, so the prefill is validated
