@@ -3,7 +3,7 @@ import { EventEmitter } from "node:events";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { ReviewEntry } from "@nimbus-dev/client";
+import { JsonRpcError, type ReviewEntry } from "@nimbus-dev/client";
 import { describe, expect, test, vi } from "vitest";
 import {
   commands,
@@ -15,6 +15,7 @@ import {
   window as vscodeWindow,
   workspace as vscodeWorkspace,
 } from "vscode";
+import { AGENT_KIT_COMMAND } from "../../src/agent-kit.js";
 import type { StepPresenter } from "../../src/branch/walk-controller.js";
 import type { ChatPanel } from "../../src/chat/chat-panel.js";
 import type { ParticipantDeps } from "../../src/chat-participant/participant-types.js";
@@ -30,6 +31,7 @@ import {
   createReadonlyJsonOpener,
   createSearchPreview,
   createSourceOpener,
+  readWorkspaceMcpJson,
 } from "../../src/extension.js";
 import type { LmToolsDeps } from "../../src/lm-tools/lm-tools.js";
 import type { Logger } from "../../src/logging.js";
@@ -86,7 +88,7 @@ function makeFakeClient(overrides: Partial<ClientLike> = {}): () => Promise<Clie
     subscribeHitl: () => ({ dispose: () => undefined }),
     subscribeConnectorConfigChanged: () => ({ dispose: () => undefined }),
     subscribeEgressAppended: () => ({ dispose: () => undefined }),
-    askStream: () => ({}),
+    askStream: () => replyHandle(""),
     cancelStream: async () => ({ ok: true }),
     getSessionTranscript: async () => ({ sessionId: "", turns: [], hasMore: false }),
     connectorListStatus: async () => [],
@@ -98,6 +100,70 @@ function makeFakeClient(overrides: Partial<ClientLike> = {}): () => Promise<Clie
   } as unknown as ClientLike;
   const merged = { ...base, ...overrides } as ClientLike;
   return async () => merged;
+}
+
+// A minimal askStream handle: one token per entry of `tokens`, then a `done`
+// carrying `reply`. A blank reply defaults to no tokens at all — what a Gateway
+// that answered nothing sends.
+function replyHandle(
+  reply: string,
+  tokens: readonly string[] = reply.trim() === "" ? [] : [reply],
+): AsyncIterable<unknown> & { streamId: string; cancel: () => Promise<void> } {
+  const events: unknown[] = [
+    ...tokens.map((text) => ({ type: "token", text })),
+    { type: "done", reply, sessionId: "s" },
+  ];
+  let i = 0;
+  return {
+    streamId: "qa",
+    cancel: async () => undefined,
+    [Symbol.asyncIterator]: () => ({
+      next: async () => {
+        const value = events[i];
+        i += 1;
+        return value === undefined ? { value: undefined, done: true } : { value, done: false };
+      },
+    }),
+  };
+}
+
+// Quick Ask's askStream: records each (input, options) and answers `reply`.
+function replyStream(
+  reply: string,
+  record?: (input: string, options?: unknown) => void,
+): ReturnType<typeof vi.fn> {
+  return vi.fn((input: string, options?: unknown) => {
+    record?.(input, options);
+    return replyHandle(reply);
+  });
+}
+
+// An askStream yielding `events` in order. `before(i)` runs before event i is
+// handed out — the hook a test uses to press Cancel mid-stream. The handle's
+// `cancel` is a spy, and every call's options are kept for the abort signal.
+function eventStream(
+  events: readonly unknown[],
+  before?: (i: number) => void,
+): ReturnType<typeof vi.fn> & { handles: Array<{ cancel: ReturnType<typeof vi.fn> }> } {
+  const handles: Array<{ cancel: ReturnType<typeof vi.fn> }> = [];
+  const fn = vi.fn((_input: string, _options?: unknown) => {
+    let i = 0;
+    const handle = {
+      streamId: "qa",
+      cancel: vi.fn(async () => undefined),
+      [Symbol.asyncIterator]: () => ({
+        next: async () => {
+          before?.(i);
+          const value = events[i];
+          i += 1;
+          return value === undefined ? { value: undefined, done: true } : { value, done: false };
+        },
+      }),
+    };
+    handles.push(handle);
+    return handle;
+  });
+  return Object.assign(fn, { handles });
 }
 
 // Regression guard for the own-vs-prototype spread bug: the real NimbusClient
@@ -222,6 +288,8 @@ interface Captured {
   fireActiveEditorChange: () => void;
   /** Fires every onDidCloseTextDocument listener for a document. */
   fireDocumentClosed: (d: { uri: { fsPath: string; scheme: string } }) => void;
+  /** Makes the workspace trusted, then fires every onDidGrantWorkspaceTrust listener. */
+  fireTrustGranted: () => void;
 }
 
 // The minimal shape the extension registers per tree view, captured so tests
@@ -373,6 +441,8 @@ function makeFixture(opts: {
     languageId?: string;
     /** Zero-based cursor line, as VS Code reports it. Defaults to 0. */
     line?: number;
+    /** Zero-based cursor column. Defaults to 0. */
+    character?: number;
     /** Zero-based selection range endpoints. Default to `line` when omitted. */
     startLine?: number;
     endLine?: number;
@@ -426,6 +496,9 @@ function makeFixture(opts: {
   directories?: readonly string[];
   /** Replaces the recording preview; the real opener is tested on its own. */
   searchPreview?: ActivateDeps["searchPreview"];
+  /** The agent-kit reader; defaults to "unreadable", which never raises the hint. */
+  readMcpJson?: ActivateDeps["readMcpJson"];
+  openTerminalWithCommand?: ActivateDeps["openTerminalWithCommand"];
 }): Captured & { deps: ActivateDeps } {
   const ctx: ExtensionContextLike = {
     subscriptions: [],
@@ -459,6 +532,7 @@ function makeFixture(opts: {
   const postedToWebview: unknown[] = [];
   const activeEditorListeners: Array<() => void> = [];
   const closeDocListeners: Array<(d: { uri: { fsPath: string; scheme: string } }) => void> = [];
+  const trustGrantedListeners: Array<() => void> = [];
   const fsRealpath = vi.fn(async (p: string): Promise<string | undefined> => {
     const map = opts.realpaths ?? {};
     return p in map ? map[p] : p;
@@ -552,7 +626,10 @@ function makeFixture(opts: {
         : {
             selection: {
               isEmpty: opts.activeEditor.empty ?? false,
-              active: { line: opts.activeEditor.line ?? 0 },
+              active: {
+                line: opts.activeEditor.line ?? 0,
+                character: opts.activeEditor.character ?? 0,
+              },
               start: {
                 line: opts.activeEditor.startLine ?? opts.activeEditor.line ?? 0,
                 character: opts.activeEditor.startCharacter ?? 0,
@@ -570,6 +647,10 @@ function makeFixture(opts: {
               fileName: opts.activeEditor?.fileName ?? "untitled",
               languageId: opts.activeEditor?.languageId ?? "plaintext",
               uri: { scheme: opts.activeEditor?.scheme ?? "file" },
+              // Zero-based, like VS Code; a line past the text is empty.
+              lineAt: (line: number) => ({
+                text: (opts.activeEditor?.text ?? "").split("\n")[line] ?? "",
+              }),
             },
           },
     // Invoked exactly as real VS Code invokes it: `task(progress, token)`,
@@ -618,6 +699,10 @@ function makeFixture(opts: {
     ),
     onDidCloseTextDocument: (listener) => {
       closeDocListeners.push(listener);
+      return { dispose: () => undefined };
+    },
+    onDidGrantWorkspaceTrust: (listener) => {
+      trustGrantedListeners.push(listener);
       return { dispose: () => undefined };
     },
   };
@@ -669,6 +754,31 @@ function makeFixture(opts: {
         preview.closes += 1;
       },
     },
+    readMcpJson: opts.readMcpJson ?? (async () => ({ kind: "unreadable" })),
+    openTerminalWithCommand: opts.openTerminalWithCommand ?? (() => undefined),
+    // Quick Ask's streaming reply tab. One openedDocs entry per OPEN, whose
+    // content follows every later write — so a test reads the tab as it ends.
+    streamDocs: {
+      writerFor: (title: string) => {
+        let entry: { title: string; content: string } | undefined;
+        const open = async (initial: string): Promise<void> => {
+          entry = { title, content: initial };
+          openedDocs.push(entry);
+        };
+        return {
+          open,
+          append: (text: string) => {
+            if (entry !== undefined) entry.content += text;
+          },
+          replace: async (text: string) => {
+            if (entry === undefined) await open(text);
+            else entry.content = text;
+          },
+          flush: async () => undefined,
+          isOpen: () => entry !== undefined,
+        };
+      },
+    },
   };
 
   // Drop the injected factory so activate() falls back to the real VS Code
@@ -714,6 +824,10 @@ function makeFixture(opts: {
     },
     fireDocumentClosed: (d) => {
       for (const l of closeDocListeners) l(d);
+    },
+    fireTrustGranted: () => {
+      workspace.isTrusted = true;
+      for (const l of trustGrantedListeners) l();
     },
     deps,
   };
@@ -2709,10 +2823,9 @@ describe("activateWithDeps", () => {
       quickPickAnswers: [{ label: "Custom question…" }],
       inputBoxAnswers: ["what is this?"],
       openClient: makeFakeClient({
-        agentInvoke: async (input: string, options?: unknown) => {
-          calls.push({ input, options });
-          return { reply: "It declares x." };
-        },
+        askStream: replyStream("It declares x.", (input, options) =>
+          calls.push({ input, options }),
+        ),
       } as unknown as Partial<ClientLike>),
     });
     activateWithDeps(f.ctx, f.deps);
@@ -2739,10 +2852,7 @@ describe("activateWithDeps", () => {
     });
     const asking = (calls: string[], reply = "ok") =>
       makeFakeClient({
-        agentInvoke: async (input: string) => {
-          calls.push(input);
-          return { reply };
-        },
+        askStream: replyStream(reply, (input) => calls.push(input)),
       } as unknown as Partial<ClientLike>);
 
     test("an edit preset sends the edit instruction for the selected lines", async () => {
@@ -2874,10 +2984,12 @@ describe("activateWithDeps", () => {
       ]);
     });
 
-    test("an edit reply with no prose opens only the diff", async () => {
+    test("an edit reply with no prose says so in its one tab and opens the diff", async () => {
       const r = replying({ pick: FIX, reply: "```\nB\n```" });
       await run(r.f);
-      expect(r.f.openedDocs).toEqual([]);
+      expect(r.f.openedDocs).toEqual([
+        { title: "Nimbus reply.md", content: "The suggested change is open as a diff." },
+      ]);
       expect(r.diffs).toHaveLength(1);
     });
 
@@ -2922,8 +3034,8 @@ describe("activateWithDeps", () => {
 
     test("an edit made while the prose tab opens refuses the diff and keeps the reply", async () => {
       const r = replying({ pick: FIX, reply: "```\nB\n```\nWhy." });
-      // Stale from the moment the prose tab is open.
-      r.live.get = () => (r.f.openedDocs.length > 0 ? "a\nX\nc\n" : r.editor.text);
+      // Stale from the moment the tab shows the prose.
+      r.live.get = () => (r.f.openedDocs.at(-1)?.content === "Why." ? "a\nX\nc\n" : r.editor.text);
       await run(r.f);
       expect(r.diffs).toEqual([]);
       expect(r.f.warnMessages.some((m) => m.includes("changed while Nimbus was answering"))).toBe(
@@ -3005,6 +3117,105 @@ describe("activateWithDeps", () => {
       expect(r.diffs).toEqual([]);
     });
 
+    test("an edit preset opens exactly one reply tab and one diff", async () => {
+      const r = replying({ pick: FIX, reply: "```\nB\n```\nWhy." });
+      await run(r.f);
+      expect(r.f.openedDocs.filter((d) => d.title === "Nimbus reply.md")).toHaveLength(1);
+      expect(r.diffs).toHaveLength(1);
+    });
+
+    // Cancel pressed after `done` arrived, while its reply tab was still
+    // opening: nothing past the stream may run — no diff and no offer.
+    test.each([
+      ["an edit preset", FIX],
+      ["a plain preset", EXPLAIN],
+    ])("a Cancel landing as %s's reply opens leaves no diff and no offer", async (_l, pick) => {
+      const cancelSubscribers: Array<() => void> = [];
+      const reply = "```\nB\n```\nWhy.";
+      const f = makeFixture({
+        activeEditor: line2(),
+        quickPickAnswers: [pick],
+        inputBoxAnswers: ["q"],
+        cancelSubscribers,
+        openClient: makeFakeClient({
+          askStream: eventStream([{ type: "done", reply, sessionId: "s" }]),
+        } as unknown as Partial<ClientLike>),
+      });
+      f.deps.workspace.textDocuments = [
+        { uri: { fsPath: "/p/a.ts", scheme: "file" }, isDirty: false, getText: () => "a\nb\nc\n" },
+      ];
+      const base = f.deps.streamDocs;
+      if (base === undefined) throw new Error("fixture has no streamDocs");
+      f.deps.streamDocs = {
+        writerFor: (title) => {
+          const w = base.writerFor(title);
+          return {
+            ...w,
+            open: async (initial: string) => {
+              await w.open(initial);
+              for (const cb of cancelSubscribers) cb();
+            },
+          };
+        },
+      };
+      const diffs: unknown[] = [];
+      f.deps.openDiff = async (d) => {
+        diffs.push(d);
+      };
+      await run(f);
+      await flush();
+      expect(diffs).toEqual([]);
+      expect(f.infoMessages.filter((m) => m.includes("this reply has code"))).toEqual([]);
+      expect(f.openedDocs).toEqual([
+        { title: "Nimbus reply.md", content: `${reply}\n\n— stopped —` },
+      ]);
+    });
+
+    // Cancel pressed on the progress notification after the first token: the
+    // tab keeps what came and says it stopped; no diff, no offer, and the
+    // stream is told both ways (abort AND cancel(), since the client listens on
+    // the signal only once its stream id is known).
+    test.each([
+      ["an edit preset", FIX],
+      ["a plain preset", EXPLAIN],
+    ])("a cancel on %s opens no diff and makes no offer", async (_label, pick) => {
+      const cancelSubscribers: Array<() => void> = [];
+      const askStream = eventStream(
+        [
+          { type: "token", text: "```\nB\n```" },
+          { type: "done", reply: "```\nB\n```", sessionId: "s" },
+        ],
+        (i) => {
+          if (i === 1) for (const cb of cancelSubscribers) cb();
+        },
+      );
+      const f = makeFixture({
+        activeEditor: line2(),
+        quickPickAnswers: [pick],
+        inputBoxAnswers: ["q"],
+        cancelSubscribers,
+        openClient: makeFakeClient({ askStream } as unknown as Partial<ClientLike>),
+      });
+      f.deps.workspace.textDocuments = [
+        { uri: { fsPath: "/p/a.ts", scheme: "file" }, isDirty: false, getText: () => "a\nb\nc\n" },
+      ];
+      const diffs: unknown[] = [];
+      f.deps.openDiff = async (d) => {
+        diffs.push(d);
+      };
+      await run(f);
+      await flush();
+      expect(diffs).toEqual([]);
+      expect(f.infoMessages.filter((m) => m.includes("this reply has code"))).toEqual([]);
+      expect(f.openedDocs).toEqual([
+        { title: "Nimbus reply.md", content: "```\nB\n```\n\n— stopped —" },
+      ]);
+      expect(askStream.handles[0]?.cancel).toHaveBeenCalledTimes(1);
+      const options = askStream.mock.calls[0]?.[1] as { signal?: AbortSignal } | undefined;
+      expect(options?.signal?.aborted).toBe(true);
+      expect(f.errorMessages).toEqual([]);
+    });
+
     test("a plain reply with no code makes no offer", async () => {
       const r = replying({ pick: EXPLAIN, reply: "words" });
       await run(r.f);
@@ -3032,10 +3243,7 @@ describe("activateWithDeps", () => {
       quickPickAnswers: [{ label: "Custom question…" }],
       inputBoxAnswers: ["summarize"],
       openClient: makeFakeClient({
-        agentInvoke: async (input: string) => {
-          calls.push({ input });
-          return { reply: "ok" };
-        },
+        askStream: replyStream("ok", (input) => calls.push({ input })),
       } as unknown as Partial<ClientLike>),
     });
     activateWithDeps(f.ctx, f.deps);
@@ -3057,10 +3265,7 @@ describe("activateWithDeps", () => {
       quickPickAnswers: [{ label: "Custom question…" }],
       inputBoxAnswers: ["explain"],
       openClient: makeFakeClient({
-        agentInvoke: async (input: string) => {
-          calls.push({ input });
-          return { reply: "ok" };
-        },
+        askStream: replyStream("ok", (input) => calls.push({ input })),
       } as unknown as Partial<ClientLike>),
     });
     activateWithDeps(f.ctx, f.deps);
@@ -3078,7 +3283,7 @@ describe("activateWithDeps", () => {
     activateWithDeps(f.ctx, f.deps);
     await flush();
     await cmd(f, "nimbus.quickAsk")();
-    expect(f.errorMessages.some((m) => m.includes("not connected"))).toBe(true);
+    expect(f.errorMessages).toContain("Nimbus: not connected to the Gateway.");
     expect(f.openedDocs).toHaveLength(0);
   });
 
@@ -3093,7 +3298,7 @@ describe("activateWithDeps", () => {
       quickPickAnswers: [{ label: "Custom question…" }],
       inputBoxAnswers: ["q"],
       openClient: makeFakeClient({
-        agentInvoke: async () => ({ reply: "   " }),
+        askStream: replyStream("   "),
       } as unknown as Partial<ClientLike>),
     });
     activateWithDeps(f.ctx, f.deps);
@@ -3103,7 +3308,7 @@ describe("activateWithDeps", () => {
     expect(f.openedDocs).toHaveLength(0);
   });
 
-  test("quick ask forwards the configured agent in a stateless one-shot options object", async () => {
+  test("quick ask forwards the configured agent and a cancel signal", async () => {
     const calls: Array<{ options?: unknown }> = [];
     const f = makeFixture({
       cfg: { askAgent: "myagent" },
@@ -3116,19 +3321,16 @@ describe("activateWithDeps", () => {
       quickPickAnswers: [{ label: "Custom question…" }],
       inputBoxAnswers: ["q"],
       openClient: makeFakeClient({
-        agentInvoke: async (_input: string, options?: unknown) => {
-          calls.push({ options });
-          return { reply: "ok" };
-        },
+        askStream: replyStream("ok", (_input, options) => calls.push({ options })),
       } as unknown as Partial<ClientLike>),
     });
     activateWithDeps(f.ctx, f.deps);
     await waitForConnect();
     await cmd(f, "nimbus.quickAsk")();
-    expect(calls[0]?.options).toEqual({ stream: false, agent: "myagent" });
+    expect(calls[0]?.options).toEqual({ agent: "myagent", signal: expect.any(AbortSignal) });
   });
 
-  test("quick ask omits the agent when askAgent is unset and stays stateless", async () => {
+  test("quick ask omits the agent when askAgent is unset", async () => {
     const calls: Array<{ options?: unknown }> = [];
     const f = makeFixture({
       activeEditor: {
@@ -3140,19 +3342,16 @@ describe("activateWithDeps", () => {
       quickPickAnswers: [{ label: "Custom question…" }],
       inputBoxAnswers: ["q"],
       openClient: makeFakeClient({
-        agentInvoke: async (_input: string, options?: unknown) => {
-          calls.push({ options });
-          return { reply: "ok" };
-        },
+        askStream: replyStream("ok", (_input, options) => calls.push({ options })),
       } as unknown as Partial<ClientLike>),
     });
     activateWithDeps(f.ctx, f.deps);
     await waitForConnect();
     await cmd(f, "nimbus.quickAsk")();
-    expect(calls[0]?.options).toEqual({ stream: false });
+    expect(calls[0]?.options).toEqual({ signal: expect.any(AbortSignal) });
   });
 
-  test("quick ask surfaces an error and opens no doc when agentInvoke rejects", async () => {
+  test("quick ask surfaces an error event and opens no doc", async () => {
     const f = makeFixture({
       activeEditor: {
         text: "x",
@@ -3163,16 +3362,171 @@ describe("activateWithDeps", () => {
       quickPickAnswers: [{ label: "Custom question…" }],
       inputBoxAnswers: ["q"],
       openClient: makeFakeClient({
-        agentInvoke: async () => {
-          throw new Error("boom");
-        },
+        askStream: eventStream([{ type: "error", code: "stream_error", message: "boom" }]),
       } as unknown as Partial<ClientLike>),
     });
     activateWithDeps(f.ctx, f.deps);
     await waitForConnect();
     await cmd(f, "nimbus.quickAsk")();
-    expect(f.errorMessages.some((m) => m.includes("quick ask failed"))).toBe(true);
+    expect(f.warnMessages).toContain("Nimbus: couldn't answer: boom.");
     expect(f.openedDocs).toHaveLength(0);
+  });
+
+  describe("quick ask streaming", () => {
+    const editor = {
+      text: "x",
+      selectionText: "const x = 1",
+      fileName: "/p/a.ts",
+      languageId: "typescript",
+    };
+    const ask = async (
+      askStream: ReturnType<typeof vi.fn>,
+      more: Partial<Parameters<typeof makeFixture>[0]> = {},
+      setup?: (f: ReturnType<typeof makeFixture>) => void,
+    ) => {
+      const f = makeFixture({
+        activeEditor: editor,
+        quickPickAnswers: [{ label: "Custom question…" }],
+        inputBoxAnswers: ["q"],
+        openClient: makeFakeClient({ askStream } as unknown as Partial<ClientLike>),
+        ...more,
+      });
+      // Every modal answer and every progress notification, in order, plus
+      // what the progress reported.
+      const order: string[] = [];
+      const reports: Array<{ message?: string }> = [];
+      const warn = f.deps.window.showWarningMessage;
+      f.deps.window.showWarningMessage = vi.fn((m: string, ...rest: unknown[]) => {
+        if ((rest[0] as { modal?: boolean } | undefined)?.modal === true) order.push("gate");
+        return (warn as (m: string, ...r: unknown[]) => Thenable<string | undefined>)(m, ...rest);
+      }) as unknown as WindowApi["showWarningMessage"];
+      const progress = f.deps.window.withProgress;
+      f.deps.window.withProgress = ((o: { title?: string }, task: unknown) => {
+        order.push(`progress:${o.title ?? ""}`);
+        return progress(o as never, (p, token) =>
+          (task as (p: ProgressLike, t: CancellationTokenLike) => Promise<unknown>)(
+            {
+              report: (v) => {
+                reports.push(v);
+                p.report(v);
+              },
+            },
+            token,
+          ),
+        );
+      }) as WindowApi["withProgress"];
+      setup?.(f);
+      activateWithDeps(f.ctx, f.deps);
+      await waitForConnect();
+      await cmd(f, "nimbus.quickAsk")();
+      return { f, order, reports };
+    };
+
+    test("the progress starts only after the gate", async () => {
+      const { order } = await ask(replyStream("ok"));
+      expect(order).toEqual(["gate", "progress:Nimbus is answering…"]);
+    });
+
+    test("a cancel at the gate starts no stream and no progress", async () => {
+      const askStream = replyStream("ok");
+      const { order } = await ask(askStream, { warnMessageClicks: [undefined] });
+      expect(askStream).not.toHaveBeenCalled();
+      expect(order).toEqual(["gate"]);
+    });
+
+    test("an approval request says so on the progress, and the next token clears it", async () => {
+      const { reports, f } = await ask(
+        eventStream([
+          { type: "token", text: "a" },
+          { type: "hitlBatch", requestId: "r", prompt: "ok?" },
+          { type: "token", text: "b" },
+          { type: "done", reply: "ab", sessionId: "s" },
+        ]),
+      );
+      expect(reports).toEqual([{ message: "Waiting for your approval…" }, { message: "" }]);
+      expect(f.openedDocs).toEqual([{ title: "Nimbus reply.md", content: "ab" }]);
+    });
+
+    test("an error after tokens stays in the tab and is shown", async () => {
+      const { f } = await ask(
+        eventStream([
+          { type: "token", text: "part" },
+          { type: "error", code: "stream_error", message: "model fell over" },
+        ]),
+      );
+      expect(f.openedDocs).toEqual([
+        { title: "Nimbus reply.md", content: "part\n\n— error: model fell over —" },
+      ]);
+      expect(f.warnMessages).toContain("Nimbus: couldn't answer: model fell over.");
+    });
+
+    test("a Gateway without askStream gets the update copy", async () => {
+      const { f } = await ask(
+        eventStream([
+          { type: "error", code: "stream_start_failed", message: "Method not found (-32601)" },
+        ]),
+      );
+      expect(f.infoMessages).toContain("Nimbus: this Gateway can't answer — update Nimbus.");
+      expect(f.warnMessages.some((m) => m.includes("couldn't answer"))).toBe(false);
+    });
+
+    test("a closed transport is reported to the connection manager", async () => {
+      const { f } = await ask(
+        eventStream([{ type: "error", code: "transport_closed", message: "gone" }]),
+      );
+      expect(f.outputAppendLines.some((l) => l.includes("Gateway transport is gone"))).toBe(true);
+      expect(f.warnMessages).toContain("Nimbus: couldn't answer: gone.");
+    });
+
+    // The manager's own test decides whether the message means a dead socket.
+    test("any other failed start is offered to the connection manager too", async () => {
+      const { f } = await ask(
+        eventStream([{ type: "error", code: "stream_start_failed", message: "socket hang up" }]),
+      );
+      expect(f.outputAppendLines.some((l) => l.includes("Gateway transport is gone"))).toBe(true);
+      expect(f.warnMessages).toContain("Nimbus: couldn't answer: socket hang up.");
+    });
+
+    test("a thrown transport error is reported and shown", async () => {
+      const { f } = await ask(
+        vi.fn(() => {
+          throw new Error("ECONNRESET");
+        }),
+      );
+      expect(f.outputAppendLines.some((l) => l.includes("Gateway transport is gone"))).toBe(true);
+      expect(f.warnMessages).toContain("Nimbus: couldn't answer: ECONNRESET.");
+    });
+
+    test("a thrown method-not-found gets the update copy", async () => {
+      const { f } = await ask(
+        vi.fn(() => {
+          throw new JsonRpcError("Method not found", -32601, undefined);
+        }),
+      );
+      expect(f.infoMessages).toContain("Nimbus: this Gateway can't answer — update Nimbus.");
+      expect(f.outputAppendLines.some((l) => l.includes("Gateway transport is gone"))).toBe(false);
+      expect(f.warnMessages.some((m) => m.includes("couldn't answer"))).toBe(false);
+    });
+
+    test("a Gateway lost during the preview says not connected and sends nothing", async () => {
+      const askStream = replyStream("ok");
+      const { f } = await ask(askStream, {}, (fx) => {
+        const warn = fx.deps.window.showWarningMessage;
+        fx.deps.window.showWarningMessage = vi.fn(async (m: string, ...rest: unknown[]) => {
+          const answer = await (
+            warn as (m: string, ...r: unknown[]) => Thenable<string | undefined>
+          )(m, ...rest);
+          // The modal is answered after the connection has gone.
+          if ((rest[0] as { modal?: boolean } | undefined)?.modal === true) {
+            for (const sub of fx.ctx.subscriptions) sub.dispose();
+          }
+          return answer;
+        }) as unknown as WindowApi["showWarningMessage"];
+      });
+      expect(askStream).not.toHaveBeenCalled();
+      expect(f.errorMessages).toContain("Nimbus: not connected to the Gateway.");
+      expect(f.openedDocs).toEqual([]);
+    });
   });
 
   test("quick ask seeds the input box with the chosen preset prompt", async () => {
@@ -3192,10 +3546,7 @@ describe("activateWithDeps", () => {
       ],
       inputBoxAnswers: ["Explain what this code does, step by step."],
       openClient: makeFakeClient({
-        agentInvoke: async (input: string) => {
-          inputs.push(input);
-          return { reply: "done" };
-        },
+        askStream: replyStream("done", (input) => inputs.push(input)),
       } as unknown as Partial<ClientLike>),
     });
     activateWithDeps(f.ctx, f.deps);
@@ -3219,10 +3570,7 @@ describe("activateWithDeps", () => {
       quickPickAnswers: [undefined],
       inputBoxAnswers: ["should not be used"],
       openClient: makeFakeClient({
-        agentInvoke: async (input: string) => {
-          inputs.push(input);
-          return { reply: "x" };
-        },
+        askStream: replyStream("x", (input) => inputs.push(input)),
       } as unknown as Partial<ClientLike>),
     });
     activateWithDeps(f.ctx, f.deps);
@@ -3239,10 +3587,9 @@ describe("activateWithDeps", () => {
     const f = makeFixture({
       inputBoxAnswers: ["q"],
       openClient: makeFakeClient({
-        agentInvoke: async () => {
+        askStream: replyStream("ok", () => {
           invoked += 1;
-          return { reply: "ok" };
-        },
+        }),
       } as unknown as Partial<ClientLike>),
     });
     activateWithDeps(f.ctx, f.deps);
@@ -3270,7 +3617,7 @@ describe("activateWithDeps", () => {
       quickPickAnswers: [{ label: "Custom question…" }],
       inputBoxAnswers: ["q"],
       openClient: makeFakeClient({
-        agentInvoke: async () => ({ reply: "ok" }),
+        askStream: replyStream("ok"),
       } as unknown as Partial<ClientLike>),
     });
     activateWithDeps(f.ctx, f.deps);
@@ -4601,10 +4948,7 @@ describe("activateWithDeps", () => {
       quickPickAnswers: [{ label: "Custom question…" }],
       inputBoxAnswers: ["q"],
       openClient: makeFakeClient({
-        agentInvoke: async (input: string) => {
-          calls.push({ input });
-          return { reply: "ok" };
-        },
+        askStream: replyStream("ok", (input) => calls.push({ input })),
       } as unknown as Partial<ClientLike>),
     });
     activateWithDeps(f.ctx, f.deps);
@@ -4929,10 +5273,9 @@ describe("pre-flight gate blocks a send", () => {
       // Dismissed — the gate fails closed.
       warnMessageClicks: [undefined],
       openClient: makeFakeClient({
-        agentInvoke: async () => {
+        askStream: replyStream("should never be produced", () => {
           invoked += 1;
-          return { reply: "should never be produced" };
-        },
+        }),
       } as unknown as Partial<ClientLike>),
     });
     activateWithDeps(f.ctx, f.deps);
@@ -4969,7 +5312,7 @@ describe("pre-flight gate blocks a send", () => {
       quickPickAnswers: [{ label: "Custom question…" }],
       inputBoxAnswers: ["what is this?"],
       openClient: makeFakeClient({
-        agentInvoke: async () => ({ reply: "ok" }),
+        askStream: replyStream("ok"),
       } as unknown as Partial<ClientLike>),
     });
     activateWithDeps(f.ctx, f.deps);
@@ -6083,7 +6426,7 @@ describe("editor integrations reach the Gateway through extension.ts", () => {
         languageId: "typescript",
         isDirty: false,
         getText: () => "",
-        lineAt: () => ({ range: { end: {} } }),
+        lineAt: () => ({ text: "", range: { end: {} } }),
       },
       selection: { isEmpty: true, active: { line: 3 }, start: { line: 3 }, end: { line: 3 } },
     };
@@ -8012,18 +8355,18 @@ describe("quick ask — the question box", () => {
     ["dismissed", undefined],
     ["answered with only whitespace", "   "],
   ])("a question box %s sends nothing and says nothing", async (_label, answer) => {
-    const agentInvoke = vi.fn(async () => ({ reply: "x" }));
+    const askStream = replyStream("x");
     const f = makeFixture({
       activeEditor: { text: "const a = 1;", empty: true, fileName: "a.ts" },
       quickPickAnswers: [{ label: "Custom question…" }],
       inputBoxAnswers: [answer],
-      openClient: makeFakeClient({ agentInvoke } as never),
+      openClient: makeFakeClient({ askStream } as never),
     });
     activateWithDeps(f.ctx, f.deps);
     await waitForConnect();
     await cmd(f, "nimbus.quickAsk")();
     expect(f.deps.window.showInputBox).toHaveBeenCalledTimes(1);
-    expect(agentInvoke).not.toHaveBeenCalled();
+    expect(askStream).not.toHaveBeenCalled();
     expect(f.errorMessages).toEqual([]);
     expect(f.openedDocs).toEqual([]);
   });
@@ -8550,7 +8893,7 @@ describe("Your branch wiring", () => {
         languageId: "typescript",
         isDirty: false,
         getText: () => "",
-        lineAt: () => ({ range: { end: {} } }),
+        lineAt: () => ({ text: "", range: { end: {} } }),
       },
       selection: { isEmpty: true, active: { line: 0 }, start: { line: 0 }, end: { line: 0 } },
     };
@@ -9295,7 +9638,7 @@ describe("Your branch wiring", () => {
             languageId: "typescript",
             isDirty: false,
             getText: () => "",
-            lineAt: () => ({ range: { end: {} } }),
+            lineAt: () => ({ text: "", range: { end: {} } }),
           },
           selection: { isEmpty: true, active: { line: 0 }, start: { line: 0 }, end: { line: 0 } },
         };
@@ -10203,5 +10546,235 @@ describe("createIndexPageLoader", () => {
     await expect(t.load({})).rejects.toBe(boom);
     expect(t.failures).toEqual([boom]);
     expect(t.warns.join("\n")).toMatch(/queryItems failed: pipe closed/);
+  });
+});
+
+describe("agent-kit hint wiring", () => {
+  const REPO = [{ uri: { fsPath: "/repo" } }];
+
+  test("the first connect reads .vscode/mcp.json once and shows the hint", async () => {
+    const readMcpJson = vi.fn(async () => ({ kind: "missing" }) as const);
+    const f = makeFixture({ workspaceFolders: REPO, readMcpJson });
+    try {
+      activateWithDeps(f.ctx, f.deps);
+      await waitForConnect();
+      await flush();
+      expect(readMcpJson).toHaveBeenCalledTimes(1);
+      expect(f.infoMessages.some((m) => m.includes(AGENT_KIT_COMMAND))).toBe(true);
+    } finally {
+      teardown(f);
+    }
+  });
+
+  test("a second connect does not read it again", async () => {
+    const readMcpJson = vi.fn(async () => ({ kind: "missing" }) as const);
+    const f = makeFixture({ workspaceFolders: REPO, readMcpJson });
+    try {
+      activateWithDeps(f.ctx, f.deps);
+      await waitForConnect();
+      await cmd(f, "nimbus.reconnect")();
+      await flush();
+      expect(readMcpJson).toHaveBeenCalledTimes(1);
+    } finally {
+      teardown(f);
+    }
+  });
+
+  test("untrusted at connect: nothing read until trust is granted, then the check runs", async () => {
+    const readMcpJson = vi.fn(async () => ({ kind: "missing" }) as const);
+    const f = makeFixture({ workspaceFolders: REPO, readMcpJson, isTrusted: false });
+    try {
+      activateWithDeps(f.ctx, f.deps);
+      await waitForConnect();
+      await flush();
+      expect(readMcpJson).not.toHaveBeenCalled();
+      f.fireTrustGranted();
+      await flush();
+      expect(readMcpJson).toHaveBeenCalledTimes(1);
+    } finally {
+      teardown(f);
+    }
+  });
+
+  test("Open in Terminal hands the install command to the terminal", async () => {
+    const openTerminalWithCommand = vi.fn();
+    const f = makeFixture({
+      workspaceFolders: REPO,
+      readMcpJson: async () => ({ kind: "missing" }),
+      openTerminalWithCommand,
+      infoMessageClicks: ["Open in Terminal"],
+    });
+    try {
+      activateWithDeps(f.ctx, f.deps);
+      await waitForConnect();
+      await flush();
+      expect(openTerminalWithCommand).toHaveBeenCalledWith(AGENT_KIT_COMMAND);
+    } finally {
+      teardown(f);
+    }
+  });
+
+  test("nimbus.checkAgentKit is registered and reports while disconnected", async () => {
+    const f = makeFixture({
+      workspaceFolders: REPO,
+      readMcpJson: async () => ({ kind: "unreadable" }),
+      openClient: async () => {
+        throw new Error("no gateway");
+      },
+    });
+    try {
+      activateWithDeps(f.ctx, f.deps);
+      await waitForConnect();
+      await cmd(f, "nimbus.checkAgentKit")();
+      expect(f.infoMessages.some((m) => m.includes("couldn't be parsed"))).toBe(true);
+    } finally {
+      teardown(f);
+    }
+  });
+});
+
+describe("Open Referenced Item wiring", () => {
+  // Just enough of a repository for the forge lookup; the branch watcher also
+  // sees it, so it carries the calls the watcher makes too.
+  const repoAt = (rootPath: string, fetchUrl: string): GitRepositoryLike =>
+    ({
+      rootPath,
+      remotes: () => [{ name: "origin", fetchUrl }],
+      upstreamRemote: () => undefined,
+      branch: () => "main",
+      onDidChange: () => ({ dispose: () => undefined }),
+    }) as unknown as GitRepositoryLike;
+
+  test("nimbus.openReference is registered and returns its promise", async () => {
+    const f = makeFixture({});
+    try {
+      activateWithDeps(f.ctx, f.deps);
+      await waitForConnect();
+      const result = cmd(f, "nimbus.openReference")();
+      expect(result).toBeInstanceOf(Promise);
+      await result;
+    } finally {
+      teardown(f);
+    }
+  });
+
+  test("a #n resolves against the active file's repository remote", async () => {
+    const itemsResolveRef = vi.fn(async () => ({ found: false as const }));
+    const f = makeFixture({
+      openClient: makeFakeClient({ itemsResolveRef } as never),
+      activeEditor: {
+        text: "// fixes #42",
+        empty: true,
+        character: 10,
+        fileName: "/w/proj/src/a.ts",
+        languageId: "typescript",
+      },
+    });
+    f.deps.git = async () => ({
+      repositories: () => [repoAt("/w/proj", "git@github.com:acme/widgets.git")],
+      onDidOpenRepository: () => ({ dispose: () => undefined }),
+    });
+    try {
+      activateWithDeps(f.ctx, f.deps);
+      await waitForConnect();
+      await cmd(f, "nimbus.openReference")();
+      expect(itemsResolveRef).toHaveBeenCalledWith({
+        number: 42,
+        service: "github",
+        repo: "acme/widgets",
+        type: "pr",
+      });
+      expect(f.infoMessages).toContain("No pull request #42 in the local index for acme/widgets.");
+    } finally {
+      teardown(f);
+    }
+  });
+
+  test("disconnected, it says so", async () => {
+    const f = makeFixture({
+      activeEditor: { text: "// fixes #42", character: 10 },
+      openClient: async () => {
+        throw new Error("no gateway");
+      },
+    });
+    try {
+      activateWithDeps(f.ctx, f.deps);
+      await waitForConnect();
+      await cmd(f, "nimbus.openReference")();
+      expect(f.warnMessages).toContain("Nimbus: not connected to the Gateway.");
+    } finally {
+      teardown(f);
+    }
+  });
+});
+
+describe("readWorkspaceMcpJson", () => {
+  const withRoot = async (fn: (root: string) => Promise<void>): Promise<void> => {
+    const root = mkdtempSync(join(tmpdir(), "nimbus-agent-kit-"));
+    try {
+      await fn(root);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  };
+
+  test("no file is missing", async () => {
+    await withRoot(async (root) => {
+      expect(await readWorkspaceMcpJson(root)).toEqual({ kind: "missing" });
+    });
+  });
+
+  test("a regular file is its text", async () => {
+    await withRoot(async (root) => {
+      mkdirSync(join(root, ".vscode"));
+      writeFileSync(join(root, ".vscode", "mcp.json"), '{ "servers": {} }');
+      expect(await readWorkspaceMcpJson(root)).toEqual({ kind: "text", text: '{ "servers": {} }' });
+    });
+  });
+
+  test("a file over 64 KB is unreadable", async () => {
+    await withRoot(async (root) => {
+      mkdirSync(join(root, ".vscode"));
+      writeFileSync(join(root, ".vscode", "mcp.json"), " ".repeat(65_537));
+      expect(await readWorkspaceMcpJson(root)).toEqual({ kind: "unreadable" });
+    });
+  });
+
+  test("exactly 64 KB is read", async () => {
+    await withRoot(async (root) => {
+      mkdirSync(join(root, ".vscode"));
+      writeFileSync(join(root, ".vscode", "mcp.json"), " ".repeat(65_536));
+      expect((await readWorkspaceMcpJson(root)).kind).toBe("text");
+    });
+  });
+
+  test("a directory is unreadable", async () => {
+    await withRoot(async (root) => {
+      mkdirSync(join(root, ".vscode", "mcp.json"), { recursive: true });
+      expect(await readWorkspaceMcpJson(root)).toEqual({ kind: "unreadable" });
+    });
+  });
+});
+
+describe("agent-kit terminal", () => {
+  test("Open in Terminal opens a Nimbus terminal in folder 0 and types the command without running it", async () => {
+    const f = makeFixture({
+      workspaceFolders: [{ uri: { fsPath: "/repo" } }],
+      readMcpJson: async () => ({ kind: "missing" }),
+      infoMessageClicks: ["Open in Terminal"],
+    });
+    delete f.deps.openTerminalWithCommand;
+    const before = stubWindow.createdTerminals.length;
+    try {
+      activateWithDeps(f.ctx, f.deps);
+      await waitForConnect();
+      await flush();
+      const t = stubWindow.createdTerminals[before];
+      expect(t?.opts).toEqual({ name: "Nimbus", cwd: "/repo" });
+      expect(t?.sent).toEqual([[AGENT_KIT_COMMAND, false]]);
+      expect(t?.shown).toBe(1);
+    } finally {
+      teardown(f);
+    }
   });
 });

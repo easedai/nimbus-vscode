@@ -15,7 +15,7 @@
   "capabilities": {
     "untrustedWorkspaces": {
       "supported": "limited",
-      "description": "In Restricted Mode the workspace-level socketPath, autoStartGateway and branch.forgeHosts settings are ignored (a workspace could otherwise redirect the IPC socket or spawn a process). Everything else works.",
+      "description": "In Restricted Mode the workspace-level socketPath, autoStartGateway and branch.forgeHosts settings are ignored (a workspace could otherwise redirect the IPC socket or spawn a process), and setting up the Nimbus agent kit is off (its install writes into the repository); Check Agent Kit still reports. Everything else works.",
       "restrictedConfigurations": [
         "nimbus.socketPath",
         "nimbus.autoStartGateway",
@@ -325,6 +325,16 @@
       {
         "command": "nimbus.generateTests",
         "title": "Generate Tests",
+        "category": "Nimbus"
+      },
+      {
+        "command": "nimbus.checkAgentKit",
+        "title": "Check Agent Kit",
+        "category": "Nimbus"
+      },
+      {
+        "command": "nimbus.openReference",
+        "title": "Open Referenced Item",
         "category": "Nimbus"
       },
       {
@@ -857,6 +867,10 @@
           "when": "editorIsOpen"
         },
         {
+          "command": "nimbus.openReference",
+          "when": "editorIsOpen"
+        },
+        {
           "command": "nimbus.diagnosticExplain",
           "when": "false"
         },
@@ -1186,6 +1200,11 @@
           "command": "nimbus.attachEnclosingFunctionToAsk",
           "when": "editorTextFocus && resourceScheme == file",
           "group": "nimbus@11"
+        },
+        {
+          "command": "nimbus.openReference",
+          "when": "editorTextFocus",
+          "group": "nimbus@12"
         }
       ],
       "scm/title": [

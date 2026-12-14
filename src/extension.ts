@@ -1,15 +1,18 @@
 import { type ChildProcess, spawn as nodeSpawn } from "node:child_process";
-import { realpath as nodeRealpath, stat as nodeStat } from "node:fs/promises";
+import { lstat as nodeLstat, realpath as nodeRealpath, stat as nodeStat } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
+import { basename, join } from "node:path";
 
 import {
   type AskStreamHandle,
   type AskStreamOptions,
   discoverSocketPath,
   type HitlRequest,
+  isJsonRpcError,
   type NimbusClient,
 } from "@nimbus-dev/client";
 import * as vscode from "vscode";
+import { createAgentKit, type McpJsonRead } from "./agent-kit-commands.js";
 import { activeFileIn } from "./audit/active-file.js";
 import { createAuditCommands } from "./audit/commands.js";
 import { looksBinaryFile } from "./branch/binary-file.js";
@@ -19,7 +22,7 @@ import { isFileDirty } from "./branch/dirty.js";
 import { createHandledStore, type HandledMarks, markOf, prKeyOf } from "./branch/handled.js";
 import { createBuildNotifier } from "./branch/notify.js";
 import { createStepPresenter, registerBranchHover } from "./branch/real-branch.js";
-import { chooseRemote } from "./branch/remote.js";
+import { chooseRemote, parseRemote } from "./branch/remote.js";
 import { createReviewCommands } from "./branch/review-commands.js";
 import { safeExternalUrl } from "./branch/safety.js";
 import { markSource, newerShown, threadToMark } from "./branch/shown.js";
@@ -81,6 +84,8 @@ import { normalizeDiagnosticMessage } from "./diagnostics/normalize.js";
 import { registerDiagnosticCodeActions } from "./diagnostics/real-provider.js";
 import { createEgressGate } from "./egress/gate.js";
 import {
+  GatewayNotConnected,
+  gateCheckedAskStream,
   gateLazyAskStream,
   gateRawAgentInvoke,
   gateRawAskStream,
@@ -103,10 +108,9 @@ import { createLogger, errMsg, type Logger } from "./logging.js";
 import {
   buildQuickAskPrompt,
   clampContext,
-  oneShotInvokeOptions,
+  NO_REPLY_NOTICE,
   QUICK_ASK_MAX_CONTEXT_CHARS,
   redactPath,
-  replyOrNotify,
   validateQuestion,
 } from "./quick-ask.js";
 import {
@@ -122,7 +126,11 @@ import {
   splitFirstFence,
 } from "./quick-ask-edit.js";
 import { filePresetsFor, type QuickAskPreset, resolvePresets } from "./quick-ask-presets.js";
+import { consumeQuickAskStream, type StreamWriter } from "./quick-ask-stream.js";
+import { createStreamDocs } from "./real-stream-doc.js";
+import { createOpenReference } from "./reference-commands.js";
 import { createScmCommands } from "./scm/commands.js";
+import { resolveContained } from "./scm/contain-path.js";
 import { isSecretPath } from "./scm/diff.js";
 import type { GitApiLike, GitRepositoryLike } from "./scm/git-types.js";
 import { createPrCommands } from "./scm/pr-commands.js";
@@ -178,6 +186,7 @@ import type {
   TextEditorLike,
   WindowApi,
   WorkspaceApi,
+  WorkspaceFolderLike,
 } from "./vscode-shim.js";
 import { PROGRESS_LOCATION_NOTIFICATION } from "./vscode-shim.js";
 import { createWorkflowCommands, type WorkflowRunTarget } from "./workflows/commands.js";
@@ -221,6 +230,12 @@ function disposeQuietly(d: DisposableLike | undefined): void {
 // user-defined preset named "Custom question…" is never mistaken for the custom
 // row.
 type QuickAskPick = QuickPickItemLike & { preset?: QuickAskPreset };
+
+const QUICK_ASK_NOT_CONNECTED = "Nimbus: not connected to the Gateway.";
+const QUICK_ASK_UPDATE = "Nimbus: this Gateway can't answer — update Nimbus.";
+// What an edit preset's tab says once its bare code block is open as a diff.
+const DIFF_IS_OPEN = "The suggested change is open as a diff.";
+const METHOD_NOT_FOUND = -32601;
 
 export interface ActivateDeps {
   window: WindowApi;
@@ -268,6 +283,12 @@ export interface ActivateDeps {
   };
   /** The search picker's preview tab; the real one is createSearchPreview. */
   searchPreview?: SearchPreview;
+  /** Folder 0's `.vscode/mcp.json`; the real one is readWorkspaceMcpJson. */
+  readMcpJson?: () => Promise<McpJsonRead>;
+  /** Agent-kit "Open in Terminal": types `cmd` into a terminal in folder 0, unsent. */
+  openTerminalWithCommand?: (cmd: string) => void;
+  /** Quick Ask's streaming reply tab; the real one is createStreamDocs. */
+  streamDocs?: { writerFor(title: string): StreamWriter };
 }
 
 export interface SearchPreview {
@@ -296,6 +317,36 @@ const defaultAttachFs: NonNullable<ActivateDeps["fs"]> = {
 // mention list. Passing `undefined` instead would fall back to the user's
 // `files.exclude`, whose default covers only VCS metadata.
 const ATTACH_FILE_EXCLUDE = "**/{node_modules,dist,out,build,.git,coverage}/**";
+
+// Far larger than any real mcp.json; past it the file is not what the CLI wrote.
+const MCP_JSON_MAX_BYTES = 64 * 1024;
+
+/**
+ * `<root>/.vscode/mcp.json`, read only if it really sits inside `root`: a
+ * missing file is "missing"; a symlink leading out, a non-regular file, a file
+ * over 64 KB or any other failure is "unreadable".
+ */
+export async function readWorkspaceMcpJson(root: string): Promise<McpJsonRead> {
+  const abs = join(root, ".vscode", "mcp.json");
+  try {
+    await nodeLstat(abs);
+  } catch (e) {
+    return (e as { code?: unknown }).code === "ENOENT"
+      ? { kind: "missing" }
+      : { kind: "unreadable" };
+  }
+  try {
+    const { where, target } = await resolveContained(defaultAttachFs.realpath, root, abs);
+    if (where !== "ok" || target === undefined) return { kind: "unreadable" };
+    const bytes = await readRegularFile(target, MCP_JSON_MAX_BYTES + 1);
+    if (!(bytes instanceof Uint8Array) || bytes.length > MCP_JSON_MAX_BYTES) {
+      return { kind: "unreadable" };
+    }
+    return { kind: "text", text: new TextDecoder().decode(bytes) };
+  } catch {
+    return { kind: "unreadable" };
+  }
+}
 
 /** A webview-supplied number that is a safe integer: finite, whole and within ±2^53−1. */
 function isInt(v: unknown): v is number {
@@ -1199,12 +1250,52 @@ export function activateWithDeps(
     })();
   };
 
+  // The agent-kit hint: folder 0 only, read from disk, never sent anywhere.
+  const folder0 = (): WorkspaceFolderLike | undefined => deps.workspace.workspaceFolders?.[0];
+  const agentKit = createAgentKit({
+    window: deps.window,
+    readMcpJson: async () => {
+      if (deps.readMcpJson !== undefined) return await deps.readMcpJson();
+      const f = folder0();
+      return f === undefined ? { kind: "unreadable" } : await readWorkspaceMcpJson(f.uri.fsPath);
+    },
+    folder: () => {
+      const f = folder0();
+      if (f === undefined) return undefined;
+      return {
+        name: f.name ?? basename(f.uri.fsPath),
+        multiRoot: (deps.workspace.workspaceFolders?.length ?? 0) > 1,
+      };
+    },
+    isTrusted: () => deps.workspace.isTrusted,
+    isConnected: () => connection.current().kind === "connected",
+    workspaceState: ctx.workspaceState,
+    globalState: ctx.globalState,
+    openTerminalWithCommand:
+      deps.openTerminalWithCommand ??
+      ((cmd) => {
+        const cwd = folder0()?.uri.fsPath;
+        const terminal = vscode.window.createTerminal(
+          cwd === undefined ? { name: "Nimbus" } : { name: "Nimbus", cwd },
+        );
+        // Typed, not run: the user reads it and presses Enter themselves.
+        terminal.sendText(cmd, false);
+        terminal.show();
+      }),
+    log,
+  });
+  // Started untrusted, the hint waits for this; the kit's own session flag
+  // keeps a later grant or reconnect from showing it twice.
+  const trustSub = deps.workspace.onDidGrantWorkspaceTrust?.(() => void agentKit.maybeHint());
+  if (trustSub !== undefined) ctx.subscriptions.push(trustSub);
+
   const stateSub = connection.onState((s) => {
     renderStatusBar(s);
     if (s.kind !== "connected") egressFeed.dispose();
     void deps.commands.executeCommand("setContext", "nimbus.connected", s.kind === "connected");
     if (s.kind === "connected") {
       resubscribe();
+      void agentKit.maybeHint();
       log.info(`Nimbus connected to Gateway at ${s.socketPath}`);
       return;
     }
@@ -2943,6 +3034,23 @@ export function activateWithDeps(
     }),
   );
 
+  // Built on first use, so activation never registers a provider Quick Ask has
+  // not needed yet.
+  let realStreamDocs: ReturnType<typeof createStreamDocs> | undefined;
+  const streamDocs = (): { writerFor(title: string): StreamWriter } => {
+    if (deps.streamDocs !== undefined) return deps.streamDocs;
+    if (realStreamDocs === undefined) {
+      realStreamDocs = createStreamDocs();
+      ctx.subscriptions.push(realStreamDocs);
+    }
+    return realStreamDocs;
+  };
+  const couldNotAnswer = (message: string): void => {
+    const trimmed = message.replace(/\.+$/, "");
+    log.warn(`nimbus.quickAsk: couldn't answer: ${trimmed}`);
+    void deps.window.showWarningMessage(`Nimbus: couldn't answer: ${trimmed}.`);
+  };
+
   register("nimbus.quickAsk", async () => {
     const editor = deps.window.activeTextEditor;
     if (editor === undefined) {
@@ -2957,9 +3065,8 @@ export function activateWithDeps(
     const hasSelection =
       !editor.selection.isEmpty && doc.getText(editor.selection).trim().length > 0;
     const scope = hasSelection ? "selected code" : "active file";
-    const client = nimbus();
-    if (client === undefined) {
-      void deps.window.showErrorMessage("Nimbus: not connected to Gateway.");
+    if (nimbus() === undefined) {
+      void deps.window.showErrorMessage(QUICK_ASK_NOT_CONNECTED);
       return;
     }
     // Infra files (terraform, k8s/helm YAML, Dockerfile, workflow YAML) get the
@@ -3018,43 +3125,111 @@ export function activateWithDeps(
       languageId: editor.document.languageId,
       truncated,
     });
-    const options = oneShotInvokeOptions(settings.askAgent());
+    const agent = settings.askAgent();
+    const ac = new AbortController();
+    const options: AskStreamOptions = {
+      ...(agent.length > 0 ? { agent } : {}),
+      signal: ac.signal,
+    };
+    // One tab for the whole answer: it streams the reply, and an edit preset's
+    // prose, refusal or fallback text replaces its content rather than opening
+    // a second `Nimbus reply.md`.
+    const writer = streamDocs().writerFor("Nimbus reply.md");
     try {
-      const invoke = gateRawAgentInvoke(client, egressGate, "quickAsk", runWithProgress);
-      const result = await invoke(
-        prompt,
-        options,
-        {
-          action: "Quick Ask",
-          files: [
-            {
-              name: redactPath(editor.document.fileName),
-              note: capture.note,
-            },
-          ],
-          omissions: [
-            ...(truncated
-              ? [`Context truncated at ${QUICK_ASK_MAX_CONTEXT_CHARS} characters.`]
-              : []),
-            ...(editTarget === undefined ? [] : [editOmission(editTarget)]),
-          ],
-        },
-        "Nimbus: asking…",
+      const stream = gateCheckedAskStream<AskStreamHandle, AskStreamOptions>(
+        () => nimbus(),
+        egressGate,
+        "quickAsk",
       );
-      const reply = replyOrNotify(result, deps.window);
-      if (reply === undefined) return;
+      const handle = await stream(prompt, options, {
+        action: "Quick Ask",
+        files: [
+          {
+            name: redactPath(editor.document.fileName),
+            note: capture.note,
+          },
+        ],
+        omissions: [
+          ...(truncated ? [`Context truncated at ${QUICK_ASK_MAX_CONTEXT_CHARS} characters.`] : []),
+          ...(editTarget === undefined ? [] : [editOmission(editTarget)]),
+        ],
+      });
+      // Only now, past the gate: a "Nimbus is answering…" notification must
+      // never sit over a preview that is still asking whether to send.
+      let cancelled = false;
+      const result = await deps.window.withProgress(
+        {
+          location: PROGRESS_LOCATION_NOTIFICATION,
+          title: "Nimbus is answering…",
+          cancellable: true,
+        },
+        async (progress, token) => {
+          const onCancel = token.onCancellationRequested(() => {
+            cancelled = true;
+            ac.abort();
+            // As well as the abort: the client listens on the signal only once
+            // the Gateway has named the stream, and cancel() ends it before then.
+            void handle
+              .cancel()
+              .then(undefined, (e: unknown) =>
+                log.debug(`nimbus.quickAsk: cancel failed: ${errMsg(e)}`),
+              );
+          });
+          try {
+            return await consumeQuickAskStream(handle, {
+              writer,
+              cancelled: () => cancelled,
+              onHitl: () => progress.report({ message: "Waiting for your approval…" }),
+              onHitlCleared: () => progress.report({ message: "" }),
+            });
+          } finally {
+            onCancel.dispose();
+          }
+        },
+      );
+      // `cancelled` as well: a Cancel landing after `done` arrived — while the
+      // tab opened or flushed — must still stop every diff and offer below.
+      if (cancelled || result.outcome === "cancelled") return;
+      if (result.outcome === "error") {
+        if (result.code === "transport_closed") {
+          // Phrased so the connection manager's dead-transport test matches.
+          connection.noteTransportFailure(new Error(`socket closed: ${result.message}`));
+        }
+        if (
+          result.code === "stream_start_failed" &&
+          /method not found|-32601/i.test(result.message)
+        ) {
+          void deps.window.showInformationMessage(QUICK_ASK_UPDATE, {});
+          return;
+        }
+        // A failed start may be a dead socket; the manager's own test decides.
+        if (result.code === "stream_start_failed") {
+          connection.noteTransportFailure(new Error(result.message));
+        }
+        couldNotAnswer(result.message);
+        return;
+      }
+      const reply = result.reply;
+      if (reply.length === 0) {
+        void deps.window.showInformationMessage(NO_REPLY_NOTICE, {});
+        return;
+      }
       // The file is re-read by path, never through the focused editor, and only
       // now: an edit made while the reply was in flight must refuse the diff.
       const planFor = (t: QuickAskTarget) =>
         planEditReply({ reply, target: t, live: liveTextOf(deps.workspace.textDocuments, t.path) });
       const diffTitle = (t: QuickAskTarget) => `${redactPath(t.path)} ↔ Nimbus quick ask`;
       const refuse = async (note: string): Promise<void> => {
-        await openReadonlyJson("Nimbus reply.md", reply);
+        await writer.replace(reply);
         void deps.window.showWarningMessage(note);
       };
       // A diff that cannot open must not lose the reply's code: the whole reply
-      // opens as text instead, as Quick Ask always did.
-      const showDiff = async (t: QuickAskTarget, plan: { left: string; right: string }) => {
+      // goes back into the tab instead, as Quick Ask always did. True when the
+      // diff opened.
+      const showDiff = async (
+        t: QuickAskTarget,
+        plan: { left: string; right: string },
+      ): Promise<boolean> => {
         try {
           await openDiff({
             title: diffTitle(t),
@@ -3062,10 +3237,12 @@ export function activateWithDeps(
             right: plan.right,
             fileName: redactPath(t.path),
           });
+          return true;
         } catch (e) {
           log.error(`nimbus.quickAsk: could not open the diff: ${errMsg(e)}`);
-          await openReadonlyJson("Nimbus reply.md", reply);
+          await writer.replace(reply);
           void deps.window.showErrorMessage(`Nimbus: could not open the diff: ${errMsg(e)}`);
+          return false;
         }
       };
       if (editTarget !== undefined) {
@@ -3075,18 +3252,20 @@ export function activateWithDeps(
           return;
         }
         if (plan.prose.length === 0) {
-          await showDiff(editTarget, plan);
+          // The tab holds the bare code block the diff now shows; say so instead.
+          if ((await showDiff(editTarget, plan)) && writer.isOpen()) {
+            await writer.replace(DIFF_IS_OPEN);
+          }
           return;
         }
         // Prose first, so the diff is the tab left in focus — and the file is
-        // checked again after that open, which the user can edit through.
-        await openReadonlyJson("Nimbus reply.md", plan.prose);
+        // checked again after that write, which the user can edit through.
+        await writer.replace(plan.prose);
         const again = planFor(editTarget);
         if (again.kind === "text") await refuse(again.note);
         else await showDiff(editTarget, again);
         return;
       }
-      await openReadonlyJson("Nimbus reply.md", reply);
       if (pick.preset?.edit === true && capture.target === undefined) {
         void deps.window.showWarningMessage(noTargetNote(capture.noTarget));
         return;
@@ -3123,8 +3302,16 @@ export function activateWithDeps(
         log.debug("nimbus.quickAsk cancelled at the pre-flight preview");
         return;
       }
-      log.error(`nimbus.quickAsk failed: ${errMsg(e)}`);
-      void deps.window.showErrorMessage(`Nimbus quick ask failed: ${errMsg(e)}`);
+      if (e instanceof GatewayNotConnected) {
+        void deps.window.showErrorMessage(QUICK_ASK_NOT_CONNECTED);
+        return;
+      }
+      if (isJsonRpcError(e) && e.code === METHOD_NOT_FOUND) {
+        void deps.window.showInformationMessage(QUICK_ASK_UPDATE, {});
+        return;
+      }
+      if (!isJsonRpcError(e)) connection.noteTransportFailure(e);
+      couldNotAnswer(errMsg(e));
     }
   });
 
@@ -3548,6 +3735,31 @@ export function activateWithDeps(
     scm.reviewChanges(deps.window.activeTextEditor?.document.fileName),
   );
   register("nimbus.draftPrDescription", (arg) => prCommands.draftPrDescription(arg));
+  // Reads only the local file, so it works disconnected.
+  register("nimbus.checkAgentKit", () => agentKit.check());
+
+  // Open Referenced Item: the local index only (items.resolve), plus an
+  // items.fetch the user clicks for, which the Gateway ledgers — no model, so
+  // no gate. The forge comes from the active file's repository remote, read
+  // through the git API awaited here rather than Your branch's cached handle,
+  // which is unset until its own wiring resolves.
+  const openReference = createOpenReference({
+    window: deps.window,
+    activeEditor: () => deps.window.activeTextEditor,
+    client: () => (connection.current().kind === "connected" ? nimbus() : undefined),
+    forgeFor: async (fileName) => {
+      const api = await gitApi();
+      const repo = repoContaining(api?.repositories() ?? [], fileName);
+      if (repo === undefined) return undefined;
+      const remote = chooseRemote(repo.remotes(), repo.upstreamRemote());
+      if (remote?.fetchUrl === undefined) return undefined;
+      return parseRemote(remote.fetchUrl, settings.branchForgeHosts());
+    },
+    openExternalUrl,
+    noteTransportFailure: (e) => connection.noteTransportFailure(e),
+    log,
+  });
+  register("nimbus.openReference", () => openReference());
   register("nimbus.generateTests", () => scm.generateTests());
   register("nimbus.generateDocstrings", () => scm.generateDocstrings());
 
