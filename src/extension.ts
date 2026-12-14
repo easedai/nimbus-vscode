@@ -128,12 +128,17 @@ import { createRealGitApi } from "./scm/real-git.js";
 import { repoContaining } from "./scm/repo-select.js";
 import {
   buildPicks,
+  type HistoryPick,
   normalizeInline,
   type RankedResult,
+  type ResultPick,
   type SearchPick,
   sameName,
   statusPick,
 } from "./search.js";
+import { createSearchHistory } from "./search-history.js";
+import { renderSearchPreview } from "./search-preview.js";
+import { describeFilters, parseSearchQuery, toSearchParams, withToken } from "./search-query.js";
 import { createSettings } from "./settings.js";
 import { type Agent, parseAgents } from "./sidebar/agents.js";
 import { createAgentsView } from "./sidebar/agents-view.js";
@@ -180,6 +185,14 @@ const INDEX_LIMIT = 100;
 // Type-to-search debounce.
 const SEARCH_DEBOUNCE_MS = 200;
 const SELECTION_PREFILL_MAX = 150;
+// How long a row must stay highlighted before it is previewed: arrowing
+// through the list should not open and repaint a tab per row passed over.
+const SEARCH_PREVIEW_DEBOUNCE_MS = 150;
+// The Filter button's Service… facet: how long to wait on the connector list,
+// with no quick input on screen, before offering only the services seen.
+const SERVICE_LIST_WAIT_MS = 3_000;
+// globalState: the preview toggle follows the person, not the workspace.
+const SEARCH_PREVIEW_KEY = "nimbus.search.preview";
 
 // Drop a subscription that belongs to a connection we have already lost. The
 // client it came from may be gone, so `dispose()` throwing is expected rather
@@ -244,6 +257,13 @@ export interface ActivateDeps {
     realpath(p: string): Promise<string | undefined>;
     isDirectory(p: string): Promise<boolean>;
   };
+  /** The search picker's preview tab; the real one is createSearchPreview. */
+  searchPreview?: SearchPreview;
+}
+
+export interface SearchPreview {
+  show(text: string): Promise<void>;
+  close(): Promise<void>;
 }
 
 const defaultAttachFs: NonNullable<ActivateDeps["fs"]> = {
@@ -834,7 +854,7 @@ export function activateWithDeps(
       const path = toRepoRelative(root, f.fsPath);
       return {
         label: `$(file) ${path}`,
-        kind: "file" as const,
+        pickKind: "file" as const,
         path,
         // The absolute path is what attaches: attachFilePath realpaths it
         // against folder 0, so the label is display only.
@@ -844,20 +864,20 @@ export function activateWithDeps(
     let indexItems: Array<{
       label: string;
       description: string;
-      kind: "index";
+      pickKind: "index";
       item: IndexItem;
       snippet: string;
     }> = [];
     // Degraded-state row: distinct from an empty `indexItems` (the index
     // genuinely has nothing for this workspace, which needs no explanation)
     // versus the index being unreachable altogether.
-    const statusItems: Array<{ label: string; description: string; kind: "status" }> = [];
+    const statusItems: Array<{ label: string; description: string; pickKind: "status" }> = [];
     const client = nimbus();
     if (client === undefined) {
       statusItems.push({
         label: "$(warning) Index unavailable",
         description: "Nimbus is not connected to the Gateway — showing files only",
-        kind: "status",
+        pickKind: "status",
       });
     } else {
       try {
@@ -873,7 +893,7 @@ export function activateWithDeps(
           return {
             label: `$(database) ${item.name}`,
             description: describeIndexItem(item),
-            kind: "index" as const,
+            pickKind: "index" as const,
             item,
             snippet: h.semanticSnippet ?? "",
           };
@@ -883,7 +903,7 @@ export function activateWithDeps(
         statusItems.push({
           label: "$(warning) Index unavailable",
           description: "The local index could not be reached — showing files only",
-          kind: "status",
+          pickKind: "status",
         });
       }
     }
@@ -891,8 +911,8 @@ export function activateWithDeps(
       placeHolder: "Attach a file or an indexed item to your question",
       matchOnDescription: true,
     });
-    if (chosen === undefined || chosen.kind === "status") return;
-    if (chosen.kind === "file") {
+    if (chosen === undefined || chosen.pickKind === "status") return;
+    if (chosen.pickKind === "file") {
       // The shared path: realpath containment, the secret-link refusal, dedup,
       // and a secret-shaped file attached unread (refused chip) — then reveal.
       const result = await attachEntry.attachFilePath(chosen.fsPath, ctl);
@@ -2058,17 +2078,149 @@ export function activateWithDeps(
     );
   });
 
+  const searchPreview = deps.searchPreview ?? createSearchPreview(ctx, log);
+  const searchHistory = createSearchHistory(ctx.globalState);
+
+  // The Filter button's facet flow. It runs after the search picker has hidden
+  // (VS Code shows one quick input at a time) and returns the query to re-open
+  // with — the same text on Esc anywhere, since nothing was chosen.
+  const chooseFilter = async (
+    value: string,
+    seen: { services: string[]; types: string[] },
+  ): Promise<string> => {
+    type Facet = { label: string; facet: "service" | "type" | "modified" | "clear" };
+    const facet = await deps.window.showQuickPick<Facet>(
+      [
+        { label: "Service…", facet: "service" },
+        { label: "Type…", facet: "type" },
+        { label: "Modified…", facet: "modified" },
+        { label: "Clear filters", facet: "clear" },
+      ],
+      { placeHolder: "Filter the search by…" },
+    );
+    if (facet === undefined) return value;
+    type Choice = { label: string; value: string | undefined };
+    switch (facet.facet) {
+      case "clear":
+        return withToken(
+          withToken(
+            withToken(withToken(value, "service", undefined), "type", undefined),
+            "since",
+            undefined,
+          ),
+          "until",
+          undefined,
+        );
+      case "service": {
+        // connectorListStatus returns every service the Gateway knows; only the
+        // configured ones are worth offering.
+        // Nothing is on screen while it loads, so the wait is capped: past
+        // SERVICE_LIST_WAIT_MS the offer falls back to the services seen.
+        let configured: string[] = [];
+        let waited: ReturnType<typeof setTimeout> | undefined;
+        try {
+          const timedOut = Symbol("timed out");
+          const listed = await Promise.race([
+            connectorOps.list(),
+            new Promise<typeof timedOut>((resolve) => {
+              waited = setTimeout(() => resolve(timedOut), SERVICE_LIST_WAIT_MS);
+            }),
+          ]);
+          if (listed === timedOut) {
+            log.debug(
+              `search filter: connectorListStatus took over ${SERVICE_LIST_WAIT_MS} ms; offering the seen services`,
+            );
+          } else {
+            configured = listed.filter((c) => !isUnconfigured(c)).map((c) => c.serviceId);
+          }
+        } catch (e) {
+          log.warn(`search filter: connectorListStatus failed: ${errMsg(e)}`);
+        } finally {
+          if (waited !== undefined) clearTimeout(waited);
+        }
+        const services = [...new Set([...configured, ...seen.services])].sort((a, b) =>
+          a.localeCompare(b),
+        );
+        const pick = await deps.window.showQuickPick<Choice>(
+          [
+            ...services.map((s) => ({ label: s, value: s })),
+            { label: "Any service", value: undefined },
+          ],
+          { placeHolder: "Only results from this service" },
+        );
+        return pick === undefined ? value : withToken(value, "service", pick.value);
+      }
+      case "type": {
+        const pick = await deps.window.showQuickPick<Choice & { other?: true }>(
+          [
+            ...seen.types.map((t) => ({ label: t, value: t })),
+            { label: "Other…", value: undefined, other: true },
+            { label: "Any type", value: undefined },
+          ],
+          { placeHolder: "Only results of this type" },
+        );
+        if (pick === undefined) return value;
+        if (pick.other !== true) return withToken(value, "type", pick.value);
+        const typed = await deps.window.showInputBox({
+          prompt: "Item type to search for",
+          placeHolder: "e.g. pr, issue, file, email",
+        });
+        const t = typed?.trim() ?? "";
+        return t === "" ? value : withToken(value, "type", t);
+      }
+      case "modified": {
+        const pick = await deps.window.showQuickPick<Choice>(
+          [
+            { label: "Last 24 hours", value: "24h" },
+            { label: "Last 7 days", value: "7d" },
+            { label: "Last 30 days", value: "30d" },
+            { label: "Any time", value: undefined },
+          ],
+          { placeHolder: "Only results modified within" },
+        );
+        if (pick === undefined) return value;
+        // withToken touches one key, so the window's other end goes separately.
+        return withToken(withToken(value, "since", pick.value), "until", undefined);
+      }
+    }
+  };
+
+  // `mode` decides what the box means. "search" is the Search command's own
+  // picker, where the text is the user's query; "plain" is every surface that
+  // seeds the box with text the user did not type as a query (a selection, an
+  // index item's name, a diagnostic), so nothing in it is read as anything but
+  // words. The preview belongs to both.
+  //
+  // `rawValue` seeds the box verbatim — no whitespace collapse, no truncation —
+  // for a re-open that must hand back exactly what was there; `seen` carries
+  // the services and types the previous picker's results showed.
   const runSearch = (
     initialValue?: string,
-    opts?: { placeholder?: string; emptyText?: string; exclude?: (r: RankedResult) => boolean },
+    opts?: {
+      mode?: "search" | "plain";
+      rawValue?: string;
+      seen?: { services: string[]; types: string[] };
+      placeholder?: string;
+      emptyText?: string;
+      exclude?: (r: RankedResult) => boolean;
+    },
   ): void => {
     const client = nimbus();
     if (client === undefined) {
       void deps.window.showErrorMessage("Nimbus: not connected to Gateway.");
       return;
     }
+    const mode = opts?.mode ?? "plain";
     const qp = deps.window.createQuickPick<SearchPick>();
     qp.placeholder = opts?.placeholder ?? "Search the local Nimbus index";
+    if (mode === "search") qp.title = "Nimbus Search";
+    // Services and types this session's results have shown (plus any carried
+    // over a filter round-trip) — what the Filter button offers.
+    const seenServices = new Set(opts?.seen?.services ?? []);
+    const seenTypes = new Set(opts?.seen?.types ?? []);
+    // Set while the picker hides for the Filter flow, which re-opens it: that
+    // hide is not the user leaving, so it closes nothing.
+    let roundTrip = false;
     // alwaysShow on every result makes these largely moot (VS Code can't filter
     // out our rows), but set both for parity with the intended UX.
     qp.matchOnDescription = true;
@@ -2078,26 +2230,242 @@ export function activateWithDeps(
     let disposed = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
 
+    // --- Preview of the highlighted row ---
+    // Anything stored other than `false` (absent, or corrupted) reads as on.
+    let previewOn = ctx.globalState.get<unknown>(SEARCH_PREVIEW_KEY) !== false;
+    let previewTimer: ReturnType<typeof setTimeout> | undefined;
+    const cancelPreview = (): void => {
+      if (previewTimer !== undefined) clearTimeout(previewTimer);
+      previewTimer = undefined;
+    };
+    const showPreview = (row: ResultPick): void => {
+      if (disposed || !previewOn) return;
+      searchPreview
+        .show(renderSearchPreview(row.result, Date.now()))
+        .catch((e: unknown) => log.debug(`search preview: show failed: ${errMsg(e)}`));
+    };
+    const closePreview = (): void => {
+      searchPreview
+        .close()
+        .catch((e: unknown) => log.debug(`search preview: close failed: ${errMsg(e)}`));
+    };
+    const activeResult = (): ResultPick | undefined => {
+      const row = qp.activeItems[0];
+      return row?.pickKind === "result" ? row : undefined;
+    };
+
+    // Title-bar buttons. A click arrives as the very object put in `buttons`,
+    // so dispatch is by identity — and a stale object (one replaced since)
+    // matches nothing. Preview is the one button every mode carries; a mode's
+    // own buttons go ahead of it.
+    const makePreviewButton = (): { iconPath: unknown; tooltip: string } => ({
+      iconPath: new vscode.ThemeIcon(previewOn ? "eye" : "eye-closed"),
+      tooltip: previewOn ? "Preview: on — click to turn off" : "Preview: off — click to turn on",
+    });
+    let previewButton = makePreviewButton();
+    const filterButton = { iconPath: new vscode.ThemeIcon("filter"), tooltip: "Filter…" };
+    const saveButton = {
+      iconPath: new vscode.ThemeIcon("star-empty"),
+      tooltip: "Save this search",
+    };
+    const renderButtons = (): void => {
+      previewButton = makePreviewButton();
+      const buttons: unknown[] = [];
+      if (mode === "search") buttons.push(filterButton, saveButton);
+      buttons.push(previewButton);
+      qp.buttons = buttons;
+    };
+    const togglePreview = (): void => {
+      previewOn = !previewOn;
+      Promise.resolve(ctx.globalState.update(SEARCH_PREVIEW_KEY, previewOn)).catch((e: unknown) =>
+        log.warn(`search preview: could not store the toggle: ${errMsg(e)}`),
+      );
+      renderButtons();
+      cancelPreview();
+      if (!previewOn) {
+        closePreview();
+        return;
+      }
+      const row = activeResult();
+      if (row !== undefined) showPreview(row);
+    };
+    const openFilter = (): void => {
+      const value = qp.value;
+      const seen = {
+        services: [...seenServices].sort((a, b) => a.localeCompare(b)),
+        types: [...seenTypes].sort((a, b) => a.localeCompare(b)),
+      };
+      roundTrip = true;
+      qp.hide();
+      void chooseFilter(value, seen)
+        .catch((e: unknown) => {
+          log.warn(`search filter failed: ${errMsg(e)}`);
+          return value;
+        })
+        .then((next) => {
+          // runSearch refuses without a Gateway, and the preview this picker
+          // kept for the re-open would then have no picker left to close it.
+          if (nimbus() === undefined) closePreview();
+          runSearch(undefined, { mode: "search", rawValue: next, seen });
+        });
+    };
+    // Quick Input buttons have no disabled state, so an empty box answers with
+    // a message rather than a greyed-out star.
+    const saveSearch = async (): Promise<void> => {
+      const q = qp.value.trim();
+      if (q === "") {
+        void deps.window.showInformationMessage("Nimbus: type a search first, then save it.", {});
+        return;
+      }
+      try {
+        const result = await searchHistory.save(q);
+        const message =
+          result === "saved"
+            ? `Nimbus: saved the search "${q}".`
+            : result === "already-saved"
+              ? `Nimbus: "${q}" is already saved.`
+              : "Nimbus: 50 saved searches is the limit — remove one first.";
+        void deps.window.showInformationMessage(message, {});
+      } catch (e) {
+        log.warn(`search: could not save "${q}": ${errMsg(e)}`);
+      }
+    };
+    renderButtons();
+
+    // --- Recent and saved searches, on the empty box (search mode only) ---
+    // One object per button kind, shared by every row: a click arrives as the
+    // object itself, so dispatch is by identity, and the row says which query.
+    const unsaveButton = { iconPath: new vscode.ThemeIcon("close"), tooltip: "Remove from saved" };
+    const saveRowButton = { iconPath: new vscode.ThemeIcon("star-empty"), tooltip: "Save" };
+    const forgetButton = { iconPath: new vscode.ThemeIcon("close"), tooltip: "Remove" };
+    const historyPick = (query: string, saved: boolean): HistoryPick => ({
+      pickKind: "history",
+      label: `$(${saved ? "star-full" : "history"}) ${query}`,
+      description: describeFilters(parseSearchQuery(query, Date.now())),
+      query,
+      saved,
+      alwaysShow: true,
+      buttons: saved ? [unsaveButton] : [saveRowButton, forgetButton],
+    });
+    const renderHistory = (): void => {
+      const saved = searchHistory.saved();
+      const savedKeys = new Set(saved.map((q) => q.toLowerCase()));
+      const recent = searchHistory.recent().filter((q) => !savedKeys.has(q.toLowerCase()));
+      const items: SearchPick[] = [];
+      if (saved.length > 0) {
+        items.push({ pickKind: "separator", label: "Saved", kind: -1 });
+        for (const q of saved) items.push(historyPick(q, true));
+      }
+      if (recent.length > 0) {
+        items.push({ pickKind: "separator", label: "Recent", kind: -1 });
+        for (const q of recent) items.push(historyPick(q, false));
+      }
+      qp.items = items;
+    };
+    // The rows belong to the empty box only; a change that lands after the
+    // user has typed (or the picker has gone) leaves the list alone.
+    const rerenderHistory = (): void => {
+      if (!disposed && qp.value.trim() === "") renderHistory();
+    };
+    const changeHistory = async (row: HistoryPick, button: unknown): Promise<void> => {
+      try {
+        if (row.saved && button === unsaveButton) await searchHistory.unsave(row.query);
+        else if (!row.saved && button === forgetButton) await searchHistory.forget(row.query);
+        else if (!row.saved && button === saveRowButton) {
+          if ((await searchHistory.save(row.query)) === "limit") {
+            void deps.window.showInformationMessage(
+              "Nimbus: 50 saved searches is the limit — remove one first.",
+              {},
+            );
+          }
+        } else return;
+      } catch (e) {
+        log.warn(`search history: could not update "${row.query}": ${errMsg(e)}`);
+      }
+      rerenderHistory();
+    };
+    // Recorded on use of a result — accept or Attach to Ask — in search mode
+    // only, and only a query long enough to be worth offering again.
+    const recordQuery = (): void => {
+      const q = qp.value.trim();
+      if (mode !== "search" || q.length < 2) return;
+      searchHistory
+        .record(q)
+        .catch((e: unknown) => log.warn(`search history: could not record "${q}": ${errMsg(e)}`));
+    };
+
+    qp.onDidTriggerButton((button) => {
+      if (button === previewButton) togglePreview();
+      else if (mode === "search" && button === filterButton) openFilter();
+      else if (mode === "search" && button === saveButton) void saveSearch();
+    });
+    // VS Code highlights the first row of every new result set, so this also
+    // previews the top hit once results land.
+    qp.onDidChangeActive((items) => {
+      cancelPreview();
+      const row = items[0];
+      if (!previewOn || row?.pickKind !== "result") return;
+      previewTimer = setTimeout(() => {
+        previewTimer = undefined;
+        showPreview(row);
+      }, SEARCH_PREVIEW_DEBOUNCE_MS);
+    });
+
     const runQuery = async (value: string): Promise<void> => {
       const mine = ++seq;
       const q = value.trim();
       if (q.length === 0) {
-        qp.items = [];
+        if (mode === "search") {
+          qp.title = "Nimbus Search";
+          renderHistory();
+        } else qp.items = [];
         qp.busy = false;
         return;
       }
+      // Search mode reads filter tokens out of the box; plain mode sends it as
+      // words, whatever it holds.
+      let params: {
+        name?: string;
+        service?: string;
+        itemType?: string;
+        sinceMs?: number;
+        untilMs?: number;
+      } = {
+        name: q,
+      };
+      let filters = "";
+      const lead: SearchPick[] = [];
+      if (mode === "search") {
+        const parsed = parseSearchQuery(value, Date.now());
+        params = toSearchParams(parsed);
+        filters = describeFilters(parsed);
+        qp.title = filters === "" ? "Nimbus Search" : `Nimbus Search — ${filters}`;
+        if (parsed.errors.length > 0)
+          lead.push(statusPick(`$(warning) ${parsed.errors.join(" · ")}`));
+        // Nothing left to search by (a lone malformed token): say why, run nothing.
+        if (Object.keys(params).length === 0) {
+          qp.items = lead;
+          qp.busy = false;
+          return;
+        }
+      }
       qp.busy = true;
       try {
-        const rows = await client.searchRanked({ name: q, limit: settings.searchLimit() });
+        const rows = await client.searchRanked({ ...params, limit: settings.searchLimit() });
         if (disposed || mine !== seq) return; // pick closed, or a newer keystroke won
         const picks = buildPicks(rows, opts?.exclude);
         for (const p of picks) {
+          if (p.result.service !== "") seenServices.add(p.result.service);
+          if (p.result.itemType !== undefined) seenTypes.add(p.result.itemType);
           if (p.canAttach === true) {
             p.buttons = [{ iconPath: new vscode.ThemeIcon("add"), tooltip: "Attach to Ask" }];
           }
         }
-        qp.items =
-          picks.length > 0 ? picks : [statusPick(opts?.emptyText ?? "No matching index records")];
+        const empty =
+          filters !== ""
+            ? `No matching index records — filters: ${filters}`
+            : (opts?.emptyText ?? "No matching index records");
+        qp.items = [...lead, ...(picks.length > 0 ? picks : [statusPick(empty)])];
       } catch (e) {
         if (disposed || mine !== seq) return;
         log.error(`nimbus.search failed: ${errMsg(e)}`);
@@ -2109,13 +2477,34 @@ export function activateWithDeps(
     };
 
     qp.onDidChangeValue((value) => {
+      // History rows go the moment the box holds text, not after the debounce,
+      // so Enter in between can't pick a stale row.
+      if (value.trim() !== "" && qp.items.some((i) => i.pickKind === "history")) qp.items = [];
       if (timer !== undefined) clearTimeout(timer);
       timer = setTimeout(() => void runQuery(value), debounceMs);
     });
 
     qp.onDidAccept(() => {
       const pick = qp.selectedItems[0];
-      if (pick === undefined || pick.isStatus === true) return;
+      if (pick?.pickKind === "history") {
+        if (timer !== undefined) clearTimeout(timer);
+        timer = undefined;
+        // Text in the box wins: a history row still selected after typing is
+        // stale, and Enter runs what was typed.
+        if (qp.value.trim() !== "") {
+          void runQuery(qp.value);
+          return;
+        }
+        // Run it in place: setting value may not echo onDidChangeValue, so
+        // query directly; the picker stays open on the results. The rows go
+        // first, so a second Enter before the results land picks nothing.
+        qp.items = [];
+        qp.value = pick.query;
+        void runQuery(pick.query);
+        return;
+      }
+      if (pick === undefined || pick.pickKind !== "result") return;
+      recordQuery();
       if (pick.canOpen && pick.url !== undefined) {
         const url = pick.url;
         void openSource({ url }).catch((e) => {
@@ -2130,8 +2519,14 @@ export function activateWithDeps(
     // The row's button attaches it to Ask and leaves the pick open, so several
     // results can be attached in one go; the panel opens without taking focus.
     qp.onDidTriggerItemButton((e) => {
+      if (e.item.pickKind === "history") {
+        void changeHistory(e.item, e.button);
+        return;
+      }
+      if (e.item.pickKind !== "result") return;
       const r = e.item.result;
-      if (e.item.canAttach !== true || r?.id === undefined) return;
+      if (e.item.canAttach !== true || r.id === undefined) return;
+      recordQuery();
       const ctl = ensureChatController({ preserveFocus: true });
       if (ctl === undefined) return;
       const item: IndexItem = { id: r.id, name: r.name, service: r.service };
@@ -2143,11 +2538,19 @@ export function activateWithDeps(
     qp.onDidHide(() => {
       disposed = true; // guard in-flight runQuery from writing to a disposed pick
       if (timer !== undefined) clearTimeout(timer);
+      cancelPreview();
+      // The Filter round-trip re-opens the search at once: the preview stays.
+      // Every other hide — Esc, focus loss, an accepted row — closes it.
+      if (!roundTrip) closePreview();
       qp.dispose();
     });
 
-    if (initialValue !== undefined) {
-      const seed = normalizeInline(initialValue, SELECTION_PREFILL_MAX);
+    const seed =
+      opts?.rawValue ??
+      (initialValue === undefined
+        ? undefined
+        : normalizeInline(initialValue, SELECTION_PREFILL_MAX));
+    if (seed !== undefined) {
       qp.value = seed;
       // Query directly rather than relying on onDidChangeValue: in real VS Code,
       // setting .value may or may not fire an onDidChangeValue echo, so we can't
@@ -2155,12 +2558,35 @@ export function activateWithDeps(
       // duplicate runQuery("...") is harmless — the latest-wins `seq` guard
       // dedupes it against this call.
       void runQuery(seed);
-    }
+    } else if (mode === "search") renderHistory();
     qp.show();
   };
 
   register("nimbus.search", () => {
-    runSearch();
+    runSearch(undefined, { mode: "search" });
+  });
+
+  // Recent searches only: saved ones are the user's deliberate keep.
+  register("nimbus.clearSearchHistory", async () => {
+    // Counted as the picker lists them: a recent search also saved shows
+    // under Saved only.
+    const savedKeys = new Set(searchHistory.saved().map((q) => q.toLowerCase()));
+    const count = searchHistory.recent().filter((q) => !savedKeys.has(q.toLowerCase())).length;
+    if (count === 0) {
+      void deps.window.showInformationMessage("Nimbus: there are no recent searches to clear.", {});
+      return;
+    }
+    const choice = await deps.window.showWarningMessage(
+      `Clear ${count} recent search${count === 1 ? "" : "es"}? Saved searches are kept.`,
+      { modal: true },
+      "Clear",
+    );
+    if (choice !== "Clear") return;
+    try {
+      await searchHistory.clearRecent();
+    } catch (e) {
+      log.warn(`search history: could not clear: ${errMsg(e)}`);
+    }
   });
 
   register("nimbus.searchSelection", () => {
@@ -2956,7 +3382,7 @@ export function createInlineHitlSurface(args: {
 // so VS Code re-resolves the content. The `.json` path extension drives syntax
 // highlighting. Injectable as deps.openReadonlyJson so tests don't touch vscode.
 export function createReadonlyJsonOpener(
-  ctx: ExtensionContextLike,
+  ctx: { subscriptions: DisposableLike[] },
   // Bound retained content so a long session of opening entries can't grow the
   // map without limit (Map preserves insertion order → oldest evicts first).
   // Callers that render large payloads (the egress preview) pass a small bound:
@@ -3040,9 +3466,9 @@ function createUntitledOpener(): (opts: {
 // Both virtual URIs end in the source's basename, so VS Code infers the
 // language from the extension natively — no setTextDocumentLanguage call, and
 // no language-change events fired at other extensions.
-export function createDiffOpener(
-  ctx: ExtensionContextLike,
-): (opts: { title: string; left: string; right: string; fileName: string }) => Promise<void> {
+export function createDiffOpener(ctx: {
+  subscriptions: DisposableLike[];
+}): (opts: { title: string; left: string; right: string; fileName: string }) => Promise<void> {
   // Only one of these exists today, but the collision above is a property of
   // the pattern, not of that one call site.
   const scheme = uniqueScheme("nimbus-diff");
@@ -3082,6 +3508,96 @@ export function createDiffOpener(
     const leftUri = vscode.Uri.parse(`${scheme}:${leftPath}`);
     const rightUri = vscode.Uri.parse(`${scheme}:${rightPath}`);
     await vscode.commands.executeCommand("vscode.diff", leftUri, rightUri, title);
+  };
+}
+
+// The search picker's live preview of the highlighted hit. Unlike the openers
+// above, which mint a URI per call, this one has ONE fixed URI: each highlight
+// replaces the text and fires onDidChange, so arrowing through results repaints
+// a single tab rather than opening a tab per row. `.txt` keeps it plain text —
+// the content is index data and is never rendered as Markdown or HTML.
+//
+// It opens as a preview tab in the active group without taking focus, so the
+// Quick Pick keeps the keyboard. `close` touches only that tab, and only while
+// it is still a preview the user has not pinned (or, with preview tabs turned
+// off, any unpinned copy): a tab they chose to keep is theirs.
+export function createSearchPreview(
+  ctx: { subscriptions: DisposableLike[] },
+  log: Logger,
+): SearchPreview {
+  const scheme = uniqueScheme("nimbus-search-preview");
+  const uri = vscode.Uri.parse(`${scheme}:/Search preview.txt`);
+  const key = uri.toString();
+  const changed = new vscode.EventEmitter<vscode.Uri>();
+  let text = "";
+  let registered = false;
+  const provider: vscode.TextDocumentContentProvider = {
+    onDidChange: changed.event,
+    provideTextDocumentContent: () => text,
+  };
+  const isVisible = (): boolean =>
+    vscode.window.visibleTextEditors.some((e) => e.document.uri.toString() === key);
+  // The open in flight, if any. A close that arrives mid-open (the picker hid
+  // before the tab appeared) waits for it, or the tab would open after the
+  // picker had gone and nothing would close it.
+  let opening: Promise<void> | undefined;
+  return {
+    show: async (next) => {
+      if (!registered) {
+        ctx.subscriptions.push(
+          vscode.workspace.registerTextDocumentContentProvider(scheme, provider),
+          changed,
+        );
+        registered = true;
+      }
+      text = next;
+      changed.fire(uri);
+      // An open already under way will show the text just fired.
+      if (opening !== undefined) return opening;
+      if (isVisible()) return;
+      const open = (async (): Promise<void> => {
+        const doc = await vscode.workspace.openTextDocument(uri);
+        await vscode.window.showTextDocument(doc, {
+          preview: true,
+          preserveFocus: true,
+          viewColumn: vscode.ViewColumn.Active,
+        });
+      })();
+      opening = open;
+      try {
+        await open;
+      } finally {
+        if (opening === open) opening = undefined;
+      }
+    },
+    close: async () => {
+      // Settled either way: a failed open leaves no tab, and show reports it.
+      await opening?.catch(() => undefined);
+      try {
+        // Typed as always present; read defensively all the same.
+        const groups = vscode.window.tabGroups as vscode.TabGroups | undefined;
+        if (groups === undefined) return;
+        // With preview tabs turned off VS Code ignores `preview: true`, so the
+        // tab opened as an ordinary one; it is still ours unless pinned.
+        const previewsOff =
+          vscode.workspace.getConfiguration("workbench.editor").get<boolean>("enablePreview") ===
+          false;
+        for (const group of groups.all) {
+          for (const tab of group.tabs) {
+            if (
+              tab.input instanceof vscode.TabInputText &&
+              tab.input.uri.toString() === key &&
+              !tab.isPinned &&
+              (tab.isPreview || previewsOff)
+            ) {
+              await groups.close(tab);
+            }
+          }
+        }
+      } catch (e) {
+        log.debug(`search preview: could not close the tab: ${errMsg(e)}`);
+      }
+    },
   };
 }
 

@@ -8,8 +8,10 @@ import { describe, expect, test, vi } from "vitest";
 import {
   commands,
   env,
+  TabInputText,
   ThemeIcon,
   Uri,
+  ViewColumn,
   window as vscodeWindow,
   workspace as vscodeWorkspace,
 } from "vscode";
@@ -25,11 +27,15 @@ import {
   activateWithDeps,
   createDiffOpener,
   createReadonlyJsonOpener,
+  createSearchPreview,
   createSourceOpener,
 } from "../../src/extension.js";
 import type { LmToolsDeps } from "../../src/lm-tools/lm-tools.js";
+import type { Logger } from "../../src/logging.js";
 import { noTargetNote } from "../../src/quick-ask-edit.js";
 import type { GitApiLike, GitRepositoryLike } from "../../src/scm/git-types.js";
+import type { RankedResult } from "../../src/search.js";
+import { renderSearchPreview } from "../../src/search-preview.js";
 import type { IndexItem } from "../../src/sidebar/index.js";
 import type {
   CancellationTokenLike,
@@ -44,6 +50,7 @@ import type {
   WindowApi,
   WorkspaceApi,
 } from "../../src/vscode-shim.js";
+import { commands as declaredCommands } from "./helpers/manifest.js";
 import { NO_RANGE_VERBS } from "./helpers/range-verbs.js";
 // The same module instance "vscode" resolves to, imported by path for the
 // members the real API types do not declare (captured providers) or declare
@@ -79,6 +86,7 @@ function makeFakeClient(overrides: Partial<ClientLike> = {}): () => Promise<Clie
     askStream: () => ({}),
     cancelStream: async () => ({ ok: true }),
     getSessionTranscript: async () => ({ sessionId: "", turns: [], hasMore: false }),
+    connectorListStatus: async () => [],
     gatewayPing: async () => ({
       version: "0.0.0-test",
       uptime: 60_000,
@@ -200,6 +208,8 @@ interface Captured {
   treeProviders: Map<string, RegisteredProvider>;
   saveJsonCalls: Array<{ defaultName: string; content: string }>;
   quickPicks: FakeQuickPick[];
+  /** What the recording search preview was asked to do, in order. */
+  preview: { shows: string[]; closes: number };
   /** The fake `fs.realpath`: a call means the path went through attachFilePath. */
   fsRealpath: ReturnType<typeof vi.fn>;
   /** Fires every onDidChangeActiveTextEditor listener, as VS Code does. */
@@ -224,7 +234,11 @@ const okAutoStarter: AutoStarter = { spawn: async () => ({ kind: "ok" }) };
 interface FakeQuickPick {
   value: string;
   placeholder: string | undefined;
+  title: string | undefined;
+  buttons: readonly unknown[];
   items: readonly unknown[];
+  activeItems: readonly unknown[];
+  ignoreFocusOut: boolean;
   busy: boolean;
   matchOnDescription: boolean;
   matchOnDetail: boolean;
@@ -233,6 +247,8 @@ interface FakeQuickPick {
   onDidAccept(cb: () => void): { dispose(): void };
   onDidHide(cb: () => void): { dispose(): void };
   onDidTriggerItemButton(cb: (e: unknown) => void): { dispose(): void };
+  onDidTriggerButton(cb: (b: unknown) => void): { dispose(): void };
+  onDidChangeActive(cb: (items: readonly unknown[]) => void): { dispose(): void };
   show(): void;
   hide(): void;
   dispose(): void;
@@ -240,7 +256,12 @@ interface FakeQuickPick {
   disposed: boolean;
   setValueAndFire(v: string): void;
   accept(sel: readonly unknown[]): void;
+  /** An ITEM button (the row's own). */
   triggerButton(item: unknown, button: unknown): void;
+  /** A TITLE-bar button. */
+  triggerTitleButton(button: unknown): void;
+  /** Highlights rows, as arrowing through the list does. */
+  setActive(items: readonly unknown[]): void;
 }
 
 function makeFakeQuickPick(): FakeQuickPick {
@@ -248,10 +269,16 @@ function makeFakeQuickPick(): FakeQuickPick {
   const acceptCbs: Array<() => void> = [];
   const hideCbs: Array<() => void> = [];
   const buttonCbs: Array<(e: { item: unknown; button: unknown }) => void> = [];
+  const titleButtonCbs: Array<(b: unknown) => void> = [];
+  const activeCbs: Array<(items: readonly unknown[]) => void> = [];
   const qp: FakeQuickPick = {
     value: "",
     placeholder: undefined,
+    title: undefined,
+    buttons: [],
     items: [],
+    activeItems: [],
+    ignoreFocusOut: false,
     busy: false,
     matchOnDescription: false,
     matchOnDetail: false,
@@ -274,6 +301,21 @@ function makeFakeQuickPick(): FakeQuickPick {
     },
     triggerButton: (item, button) => {
       for (const cb of buttonCbs) cb({ item, button });
+    },
+    onDidTriggerButton: (cb) => {
+      titleButtonCbs.push(cb);
+      return { dispose: () => undefined };
+    },
+    triggerTitleButton: (button) => {
+      for (const cb of titleButtonCbs) cb(button);
+    },
+    onDidChangeActive: (cb) => {
+      activeCbs.push(cb);
+      return { dispose: () => undefined };
+    },
+    setActive: (items) => {
+      qp.activeItems = items;
+      for (const cb of activeCbs) cb(items);
     },
     show: () => {
       qp.shown = true;
@@ -343,9 +385,9 @@ function makeFixture(opts: {
   realProofSave?: boolean;
   quickPickAnswers?: Array<
     | { label: string; preset?: { label: string; prompt: string; edit?: true } }
-    | { label: string; kind: "file"; path: string; fsPath: string }
-    | { label: string; description?: string; kind: "index"; item: IndexItem; snippet: string }
-    | { label: string; kind: "status" }
+    | { label: string; pickKind: "file"; path: string; fsPath: string }
+    | { label: string; description?: string; pickKind: "index"; item: IndexItem; snippet: string }
+    | { label: string; pickKind: "status" }
     | undefined
   >;
   infoMessageClicks?: Array<string | undefined>;
@@ -375,11 +417,15 @@ function makeFixture(opts: {
   realpaths?: Record<string, string | undefined>;
   /** Paths the fake `fs.isDirectory` reports as directories. */
   directories?: readonly string[];
+  /** Replaces the recording preview; the real opener is tested on its own. */
+  searchPreview?: ActivateDeps["searchPreview"];
 }): Captured & { deps: ActivateDeps } {
   const ctx: ExtensionContextLike = {
     subscriptions: [],
     workspaceState: new FakeMemento(),
+    globalState: new FakeMemento(),
   };
+  const preview = { shows: [] as string[], closes: 0 };
   const commandHandlers = new Map<string, (...args: unknown[]) => unknown>();
   const outputAppendLines: string[] = [];
   let outputShown = 0;
@@ -608,6 +654,14 @@ function makeFixture(opts: {
       realpath: fsRealpath,
       isDirectory: async (p: string) => (opts.directories ?? []).includes(p),
     },
+    searchPreview: opts.searchPreview ?? {
+      show: async (text: string) => {
+        preview.shows.push(text);
+      },
+      close: async () => {
+        preview.closes += 1;
+      },
+    },
   };
 
   // Drop the injected factory so activate() falls back to the real VS Code
@@ -646,6 +700,7 @@ function makeFixture(opts: {
     treeProviders,
     saveJsonCalls,
     quickPicks,
+    preview,
     fsRealpath,
     fireActiveEditorChange: () => {
       for (const l of activeEditorListeners) l();
@@ -1207,7 +1262,7 @@ describe("activateWithDeps", () => {
       quickPickAnswers: [
         {
           label: "$(file) src/a.ts",
-          kind: "file",
+          pickKind: "file",
           path: "src/a.ts",
           fsPath: "/home/dev/proj/src/a.ts",
         },
@@ -1276,10 +1331,10 @@ describe("activateWithDeps", () => {
     const showQuickPick = f.deps.window.showQuickPick as ReturnType<typeof vi.fn>;
     const items = showQuickPick.mock.calls[0]?.[0] as Array<{
       label: string;
-      kind?: string;
+      pickKind?: string;
     }>;
     expect(items.some((i) => i.label === "$(file) src/a.ts")).toBe(true);
-    const status = items.find((i) => i.kind === "status");
+    const status = items.find((i) => i.pickKind === "status");
     expect(status?.label).toContain("Index unavailable");
   });
 
@@ -1293,7 +1348,7 @@ describe("activateWithDeps", () => {
           throw new Error("index down");
         },
       } as never),
-      quickPickAnswers: [{ label: "$(warning) Index unavailable", kind: "status" }],
+      quickPickAnswers: [{ label: "$(warning) Index unavailable", pickKind: "status" }],
     });
     activateWithDeps(f.ctx, f.deps);
     await waitForConnect();
@@ -1308,7 +1363,7 @@ describe("activateWithDeps", () => {
       quickPickAnswers: [
         {
           label: "$(database) .env",
-          kind: "index",
+          pickKind: "index",
           item: { id: "x", name: ".env", service: "gdrive" },
           snippet: "SECRET=1",
         },
@@ -1336,7 +1391,7 @@ describe("activateWithDeps", () => {
       quickPickAnswers: [
         {
           label: "$(database) Report",
-          kind: "index",
+          pickKind: "index",
           item: { id: "x", name: "Report", service: "github" },
           snippet: "Already-known snippet content.",
         },
@@ -1586,7 +1641,7 @@ describe("activateWithDeps", () => {
       quickPickAnswers: [
         {
           label: "$(file) src/a.ts",
-          kind: "file",
+          pickKind: "file",
           path: "src/a.ts",
           fsPath: "/home/dev/proj/src/a.ts",
         },
@@ -1666,7 +1721,7 @@ describe("activateWithDeps", () => {
       findFilesResult: [{ fsPath: "/home/dev/proj/.env" }],
       openClient: makeFakeClient({ searchRanked: async () => [] } as never),
       quickPickAnswers: [
-        { label: "$(file) .env", kind: "file", path: ".env", fsPath: "/home/dev/proj/.env" },
+        { label: "$(file) .env", pickKind: "file", path: ".env", fsPath: "/home/dev/proj/.env" },
       ],
     });
     f.deps.workspace.openTextDocument = openTextDocument;
@@ -2639,7 +2694,7 @@ describe("activateWithDeps", () => {
     qp.setValueAndFire("zzz");
     await flush();
     expect(qp.items).toHaveLength(1);
-    expect((qp.items[0] as { isStatus?: boolean }).isStatus).toBe(true);
+    expect((qp.items[0] as { pickKind?: string }).pickKind).toBe("status");
     qp.accept([qp.items[0]]);
     expect(f.infoMessages.some((m) => /No source to open/.test(m))).toBe(false);
   });
@@ -3925,7 +3980,11 @@ describe("activate", () => {
     ]) {
       vi.stubEnv(k, home);
     }
-    const ctx: ExtensionContextLike = { subscriptions: [], workspaceState: new FakeMemento() };
+    const ctx: ExtensionContextLike = {
+      subscriptions: [],
+      workspaceState: new FakeMemento(),
+      globalState: new FakeMemento(),
+    };
     try {
       activate(ctx as never);
       expect(registered).toContain("nimbus.refreshBranch");
@@ -3984,7 +4043,11 @@ describe("createSourceOpener", () => {
 describe("createReadonlyJsonOpener", () => {
   test("evicts oldest documents beyond the requested bound", async () => {
     const spy = vi.spyOn(vscodeWorkspace, "registerTextDocumentContentProvider");
-    const ctx: ExtensionContextLike = { subscriptions: [], workspaceState: new FakeMemento() };
+    const ctx: ExtensionContextLike = {
+      subscriptions: [],
+      workspaceState: new FakeMemento(),
+      globalState: new FakeMemento(),
+    };
     // The egress preview passes a small bound: a full outbound prompt is among
     // the largest strings this extension builds, and the shared opener keeps 50.
     const open = createReadonlyJsonOpener(ctx, 2);
@@ -4009,7 +4072,11 @@ describe("createReadonlyJsonOpener", () => {
   // path a real Uri would produce.
   test("a title containing '?' still resolves, though Uri.parse truncates the path", async () => {
     const spy = vi.spyOn(vscodeWorkspace, "registerTextDocumentContentProvider");
-    const ctx: ExtensionContextLike = { subscriptions: [], workspaceState: new FakeMemento() };
+    const ctx: ExtensionContextLike = {
+      subscriptions: [],
+      workspaceState: new FakeMemento(),
+      globalState: new FakeMemento(),
+    };
     const open = createReadonlyJsonOpener(ctx);
     await open("Nimbus — Why is this here?.md", "WHY BODY");
     const provider = spy.mock.calls[0]?.[1] as {
@@ -4040,7 +4107,11 @@ describe("createReadonlyJsonOpener", () => {
   test("two openers get their own scheme, so neither shadows the other", async () => {
     const spy = vi.spyOn(vscodeWorkspace, "registerTextDocumentContentProvider");
     const opened = vi.spyOn(vscodeWorkspace, "openTextDocument");
-    const ctx: ExtensionContextLike = { subscriptions: [], workspaceState: new FakeMemento() };
+    const ctx: ExtensionContextLike = {
+      subscriptions: [],
+      workspaceState: new FakeMemento(),
+      globalState: new FakeMemento(),
+    };
     const preview = createReadonlyJsonOpener(ctx, 5);
     const shared = createReadonlyJsonOpener(ctx);
     await preview("Nimbus outbound.md", "PREVIEW BODY");
@@ -4080,7 +4151,11 @@ describe("createReadonlyJsonOpener", () => {
 describe("createDiffOpener", () => {
   test("resolves both sides even when the file name truncates the path", async () => {
     const spy = vi.spyOn(vscodeWorkspace, "registerTextDocumentContentProvider");
-    const ctx: ExtensionContextLike = { subscriptions: [], workspaceState: new FakeMemento() };
+    const ctx: ExtensionContextLike = {
+      subscriptions: [],
+      workspaceState: new FakeMemento(),
+      globalState: new FakeMemento(),
+    };
     const openDiff = createDiffOpener(ctx);
     await openDiff({ title: "T", left: "LEFT", right: "RIGHT", fileName: "we?ird.ts" });
     const provider = spy.mock.calls[0]?.[1] as {
@@ -4098,7 +4173,11 @@ describe("createDiffOpener", () => {
 
   test("keeps the two sides distinct within one sequence", async () => {
     const spy = vi.spyOn(vscodeWorkspace, "registerTextDocumentContentProvider");
-    const ctx: ExtensionContextLike = { subscriptions: [], workspaceState: new FakeMemento() };
+    const ctx: ExtensionContextLike = {
+      subscriptions: [],
+      workspaceState: new FakeMemento(),
+      globalState: new FakeMemento(),
+    };
     const openDiff = createDiffOpener(ctx);
     await openDiff({ title: "T", left: "L1", right: "R1", fileName: "a.ts" });
     await openDiff({ title: "T", left: "L2", right: "R2", fileName: "a.ts" });
@@ -4880,7 +4959,7 @@ describe("attachments, end to end", () => {
       quickPickAnswers: [
         {
           label: "$(file) src/a.ts",
-          kind: "file",
+          pickKind: "file",
           path: "src/a.ts",
           fsPath: "/home/dev/proj/src/a.ts",
         },
@@ -4908,7 +4987,7 @@ describe("attachments, end to end", () => {
       findFilesResult: [{ fsPath: "/home/dev/proj/.env" }],
       openClient: makeFakeClient({ askStream, searchRanked: async () => [] } as never),
       quickPickAnswers: [
-        { label: "$(file) .env", kind: "file", path: ".env", fsPath: "/home/dev/proj/.env" },
+        { label: "$(file) .env", pickKind: "file", path: ".env", fsPath: "/home/dev/proj/.env" },
       ],
       inputBoxAnswers: ["what is in it?"],
     });
@@ -5983,6 +6062,1044 @@ describe("search picker lifecycle", () => {
   });
 });
 
+describe("search modes and the preview", () => {
+  const HIT = { name: "a.ts", service: "github", semanticSnippet: "hello\nworld", score: 1 };
+
+  async function openSearch(
+    command: string,
+    fixture: Parameters<typeof makeFixture>[0] = {},
+    ...args: unknown[]
+  ): Promise<{ f: ReturnType<typeof makeFixture>; qp: FakeQuickPick; calls: unknown[] }> {
+    const calls: unknown[] = [];
+    const f = makeFixture({
+      searchDebounceMs: 0,
+      openSource: async () => undefined,
+      openClient: makeFakeClient({
+        searchRanked: async (p: unknown) => {
+          calls.push(p);
+          return [HIT];
+        },
+      } as never),
+      ...fixture,
+    });
+    activateWithDeps(f.ctx, f.deps);
+    await waitForConnect();
+    await cmd(f, command)(...args);
+    const qp = f.quickPicks[0];
+    if (qp === undefined) throw new Error("no quick pick opened");
+    return { f, qp, calls };
+  }
+
+  async function searchWithHit(): Promise<{
+    f: ReturnType<typeof makeFixture>;
+    qp: FakeQuickPick;
+    hit: { pickKind: string; result: RankedResult };
+  }> {
+    const { f, qp } = await openSearch("nimbus.search");
+    qp.setValueAndFire("auth");
+    await flush();
+    const hit = qp.items[0] as { pickKind: string; result: RankedResult } | undefined;
+    if (hit?.pickKind !== "result") throw new Error("no result row");
+    return { f, qp, hit };
+  }
+
+  const iconOf = (b: unknown): string | undefined =>
+    ((b as { iconPath?: unknown }).iconPath as ThemeIcon | undefined)?.id;
+  // A mode's own buttons sit ahead of Preview, so find it by its icon.
+  const previewButtonOf = (qp: FakeQuickPick): unknown =>
+    qp.buttons.find((b) => iconOf(b) === "eye" || iconOf(b) === "eye-closed");
+
+  const TOKENS = "type:string foo";
+  test.each([
+    [
+      "Search Selection",
+      "nimbus.searchSelection",
+      { activeEditor: { text: TOKENS, selectionText: TOKENS, empty: false } },
+      undefined,
+    ],
+    [
+      "Find related (selection)",
+      "nimbus.findRelated",
+      { activeEditor: { text: TOKENS, selectionText: TOKENS, empty: false } },
+      undefined,
+    ],
+    [
+      "Find related (index row)",
+      "nimbus.findRelatedFromIndex",
+      {},
+      { payload: { id: "1", name: TOKENS, service: "gdrive" } },
+    ],
+    [
+      "prior occurrences",
+      DIAGNOSTIC_COMMANDS.priorOccurrences,
+      {},
+      { context: {}, fullText: "", query: TOKENS, documentPath: "/p/a.ts" },
+    ],
+  ])("plain mode ignores tokens: %s", async (_label, command, fixture, arg) => {
+    const { qp, calls } = await openSearch(command, fixture, arg);
+    await flush();
+    const sent = calls[0] as Record<string, unknown> | undefined;
+    expect(sent?.["name"]).toBe(TOKENS);
+    expect(sent !== undefined && "itemType" in sent).toBe(false);
+    // Plain mode carries only the Preview button.
+    expect(qp.buttons).toHaveLength(1);
+    expect(iconOf(qp.buttons[0])).toBe("eye");
+  });
+
+  test("search mode carries the Preview button, on by default", async () => {
+    const { qp } = await openSearch("nimbus.search");
+    expect(qp.buttons.map(iconOf)).toContain("eye");
+  });
+
+  describe("with fake timers", () => {
+    test("a highlighted result is previewed once, 150 ms later", async () => {
+      const { f, qp, hit } = await searchWithHit();
+      vi.useFakeTimers();
+      try {
+        qp.setActive([hit]);
+        await vi.advanceTimersByTimeAsync(149);
+        expect(f.preview.shows).toEqual([]);
+        await vi.advanceTimersByTimeAsync(1);
+        expect(f.preview.shows).toEqual([renderSearchPreview(hit.result, Date.now())]);
+        await vi.advanceTimersByTimeAsync(1000);
+        expect(f.preview.shows).toHaveLength(1);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    test("a status row is never previewed, and cancels a pending preview", async () => {
+      const { f, qp, hit } = await searchWithHit();
+      vi.useFakeTimers();
+      try {
+        qp.setActive([hit]);
+        await vi.advanceTimersByTimeAsync(100);
+        qp.setActive([{ pickKind: "status", label: "No matching index records" }]);
+        await vi.advanceTimersByTimeAsync(1000);
+        expect(f.preview.shows).toEqual([]);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    test("hiding cancels a pending preview and closes the preview tab", async () => {
+      const { f, qp, hit } = await searchWithHit();
+      vi.useFakeTimers();
+      try {
+        qp.setActive([hit]);
+        qp.hide();
+        await vi.advanceTimersByTimeAsync(1000);
+        expect(f.preview.shows).toEqual([]);
+        expect(f.preview.closes).toBe(1);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+  });
+
+  test("accepting a row closes the preview", async () => {
+    const { f, qp, hit } = await searchWithHit();
+    qp.accept([hit]);
+    await flush();
+    expect(qp.disposed).toBe(true);
+    expect(f.preview.closes).toBe(1);
+  });
+
+  test("accepting a row with no source to open closes the preview too", async () => {
+    const { f, qp, hit } = await searchWithHit();
+    qp.accept([{ ...hit, canOpen: false }]);
+    await flush();
+    expect(f.infoMessages.some((m) => m.startsWith("No source to open"))).toBe(true);
+    expect(qp.disposed).toBe(true);
+    expect(f.preview.closes).toBe(1);
+  });
+
+  test("the Preview button toggles, persists, closes when off and shows at once when on", async () => {
+    const { f, qp, hit } = await searchWithHit();
+    qp.setActive([hit]);
+    qp.triggerTitleButton(previewButtonOf(qp));
+    expect(f.ctx.globalState.get("nimbus.search.preview")).toBe(false);
+    expect(f.preview.closes).toBe(1);
+    expect(qp.buttons.map(iconOf)).toEqual(["filter", "star-empty", "eye-closed"]);
+    // Off: a highlight previews nothing.
+    qp.setActive([hit]);
+    await new Promise((r) => setTimeout(r, 200));
+    expect(f.preview.shows).toEqual([]);
+    // On again: the current row is previewed immediately, without a debounce.
+    qp.triggerTitleButton(previewButtonOf(qp));
+    expect(f.ctx.globalState.get("nimbus.search.preview")).toBe(true);
+    expect(f.preview.shows).toHaveLength(1);
+    expect(qp.buttons.map(iconOf)).toEqual(["filter", "star-empty", "eye"]);
+  });
+
+  test("a stored off is honoured by the next picker", async () => {
+    const { f, qp } = await searchWithHit();
+    qp.triggerTitleButton(previewButtonOf(qp));
+    qp.hide();
+    await cmd(f, "nimbus.search")();
+    const next = f.quickPicks[1];
+    expect(next?.buttons.map(iconOf)).toEqual(["filter", "star-empty", "eye-closed"]);
+  });
+
+  test("a title button the picker did not create does nothing", async () => {
+    const { f, qp } = await searchWithHit();
+    qp.triggerTitleButton({ iconPath: new ThemeIcon("eye"), tooltip: "lookalike" });
+    expect(f.ctx.globalState.get("nimbus.search.preview")).toBeUndefined();
+    expect(f.preview.closes).toBe(0);
+  });
+});
+
+describe("search mode filters", () => {
+  const GH = { name: "a.ts", service: "github", itemType: "pr", score: 1 };
+  const iconOf = (b: unknown): string | undefined =>
+    ((b as { iconPath?: unknown }).iconPath as ThemeIcon | undefined)?.id;
+  const buttonOf = (qp: FakeQuickPick, icon: string): unknown => {
+    const b = qp.buttons.find((x) => iconOf(x) === icon);
+    if (b === undefined) throw new Error(`no ${icon} button`);
+    return b;
+  };
+  type Sent = Record<string, unknown>;
+
+  async function open(
+    o: {
+      rows?: (call: number) => unknown[];
+      connectors?: () => Promise<unknown[]>;
+      fixture?: Parameters<typeof makeFixture>[0];
+    } = {},
+  ): Promise<{ f: ReturnType<typeof makeFixture>; qp: FakeQuickPick; calls: Sent[] }> {
+    const calls: Sent[] = [];
+    const f = makeFixture({
+      searchDebounceMs: 0,
+      openSource: async () => undefined,
+      openClient: makeFakeClient({
+        searchRanked: async (p: unknown) => {
+          calls.push(p as Sent);
+          return o.rows ? o.rows(calls.length) : [GH];
+        },
+        connectorListStatus: o.connectors ?? (async () => []),
+      } as never),
+      ...o.fixture,
+    });
+    activateWithDeps(f.ctx, f.deps);
+    await waitForConnect();
+    await cmd(f, "nimbus.search")();
+    const qp = f.quickPicks[0];
+    if (qp === undefined) throw new Error("no quick pick opened");
+    return { f, qp, calls };
+  }
+
+  async function type(qp: FakeQuickPick, value: string): Promise<void> {
+    qp.setValueAndFire(value);
+    await flush();
+  }
+
+  // Scripts the facet and value pickers by label; records every list offered.
+  function scriptPicks(
+    f: ReturnType<typeof makeFixture>,
+    answers: Array<string | undefined>,
+  ): Array<string[]> {
+    const offered: Array<string[]> = [];
+    f.deps.window.showQuickPick = vi.fn(async (items: readonly { label: string }[]) => {
+      offered.push(items.map((i) => i.label));
+      const want = answers.shift();
+      return want === undefined ? undefined : items.find((i) => i.label === want);
+    }) as unknown as typeof f.deps.window.showQuickPick;
+    return offered;
+  }
+
+  async function filterVia(
+    f: ReturnType<typeof makeFixture>,
+    qp: FakeQuickPick,
+    answers: Array<string | undefined>,
+  ): Promise<{ next: FakeQuickPick; offered: Array<string[]> }> {
+    const before = f.quickPicks.length;
+    const offered = scriptPicks(f, answers);
+    qp.triggerTitleButton(buttonOf(qp, "filter"));
+    await flush();
+    const next = f.quickPicks[before];
+    if (next === undefined) throw new Error("the search was not re-opened");
+    return { next, offered };
+  }
+
+  test("filters reach searchRanked, and absent ones are absent", async () => {
+    const { qp, calls } = await open();
+    await type(qp, "auth service:github type:pr since:2026-12-01 until:2026-12-10");
+    expect(calls.at(-1)).toEqual({
+      name: "auth",
+      service: "github",
+      itemType: "pr",
+      sinceMs: new Date(2026, 11, 1).getTime(),
+      untilMs: new Date(2026, 11, 10, 23, 59, 59, 999).getTime(),
+      limit: 50,
+    });
+    await type(qp, "auth");
+    expect(calls.at(-1)).toEqual({ name: "auth", limit: 50 });
+  });
+
+  test("a filter-only query omits name and still runs", async () => {
+    const { qp, calls } = await open();
+    await type(qp, "service:github");
+    expect(calls.at(-1)).toEqual({ service: "github", limit: 50 });
+    expect((qp.items[0] as { pickKind: string }).pickKind).toBe("result");
+  });
+
+  test("the title names the filters", async () => {
+    const { qp } = await open();
+    expect(qp.title).toBe("Nimbus Search");
+    await type(qp, "auth service:github since:7d");
+    expect(qp.title).toBe("Nimbus Search — service github · last 7 days");
+    await type(qp, "auth");
+    expect(qp.title).toBe("Nimbus Search");
+  });
+
+  test("a parse error is a first, inert warning row", async () => {
+    const { f, qp, calls } = await open();
+    await type(qp, "auth since:7x");
+    expect(calls.at(-1)).toEqual({ name: "auth", limit: 50 });
+    const first = qp.items[0] as { pickKind: string; label: string };
+    expect(first.pickKind).toBe("status");
+    expect(first.label).toBe('$(warning) since: "7x" is not a duration or date');
+    expect((qp.items[1] as { pickKind: string }).pickKind).toBe("result");
+    qp.accept([first]);
+    expect(qp.disposed).toBe(false);
+    expect(f.infoMessages).toEqual([]);
+  });
+
+  test("empty results under filters name the filters", async () => {
+    const { qp } = await open({ rows: () => [] });
+    await type(qp, "auth service:github");
+    expect(qp.items.map((i) => (i as { label: string }).label)).toEqual([
+      "No matching index records — filters: service github",
+    ]);
+  });
+
+  test("Service… offers configured ∪ seen services, and re-opens with the token and the seen sets", async () => {
+    const connectors = async () => [
+      { serviceId: "slack", healthState: "ok" },
+      { serviceId: "jira", healthState: "not_configured" },
+      { serviceId: "github" },
+    ];
+    // Only the first search returns rows: the re-opened picker's offer must
+    // still know github and pr from the seen sets it was handed.
+    const { f, qp, calls } = await open({
+      connectors,
+      rows: (n) => (n === 1 ? [GH, { name: "b", service: "linear", score: 1 }] : []),
+    });
+    await type(qp, "auth");
+    const { next, offered } = await filterVia(f, qp, ["Service…", "slack"]);
+    expect(offered[0]).toEqual(["Service…", "Type…", "Modified…", "Clear filters"]);
+    expect(offered[1]).toEqual(["github", "linear", "slack", "Any service"]);
+    expect(qp.disposed).toBe(true);
+    expect(next.value).toBe("auth service:slack");
+    expect(calls.at(-1)).toEqual({ name: "auth", service: "slack", limit: 50 });
+    const again = await filterVia(f, next, ["Type…", undefined]);
+    expect(again.offered[1]).toEqual(["pr", "Other…", "Any type"]);
+    const third = await filterVia(f, again.next, ["Service…", undefined]);
+    expect(third.offered[1]).toEqual(["github", "linear", "slack", "Any service"]);
+  });
+
+  test("Service… on a connector-list failure offers only the seen services", async () => {
+    // Fails only once the picker is up: the status-bar poll at connect reads
+    // the same list, and a connection that never settles opens no picker.
+    let fail = false;
+    const { f, qp } = await open({
+      connectors: async () => {
+        if (fail) throw new Error("socket closed");
+        return [];
+      },
+    });
+    fail = true;
+    await type(qp, "auth");
+    const { next, offered } = await filterVia(f, qp, ["Service…", "Any service"]);
+    expect(offered[1]).toEqual(["github", "Any service"]);
+    expect(next.value).toBe("auth");
+    expect(f.outputAppendLines.some((l) => l.includes("socket closed"))).toBe(true);
+  });
+
+  test("Service… waits at most 3 s for the connector list, then offers the seen services", async () => {
+    // Hangs only once the picker is up: the status-bar poll at connect reads
+    // the same list.
+    let hang = false;
+    const { f, qp } = await open({
+      connectors: () => (hang ? new Promise<unknown[]>(() => undefined) : Promise.resolve([])),
+    });
+    hang = true;
+    await type(qp, "auth");
+    const before = f.quickPicks.length;
+    const offered = scriptPicks(f, ["Service…", "Any service"]);
+    vi.useFakeTimers();
+    try {
+      qp.triggerTitleButton(buttonOf(qp, "filter"));
+      await vi.advanceTimersByTimeAsync(2_999);
+      expect(offered).toHaveLength(1); // still waiting on the list
+      await vi.advanceTimersByTimeAsync(1);
+      expect(offered[1]).toEqual(["github", "Any service"]);
+      expect(f.quickPicks[before]?.value).toBe("auth");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test("a 200-character quoted value survives the round-trip intact", async () => {
+    const { f, qp, calls } = await open();
+    const long = "x y ".repeat(50).trim(); // 199 chars, spaces inside
+    const value = `auth   service:"${long}"`;
+    await type(qp, value);
+    const { next } = await filterVia(f, qp, ["Type…", "pr"]);
+    expect(next.value).toBe(`auth service:"${long}" type:pr`);
+    expect(calls.at(-1)).toEqual({ name: "auth", service: long, itemType: "pr", limit: 50 });
+  });
+
+  test.each([
+    ["Last 24 hours", "auth since:24h"],
+    ["Last 7 days", "auth since:7d"],
+    ["Last 30 days", "auth since:30d"],
+    ["Any time", "auth"],
+  ])("Modified… → %s", async (choice, expected) => {
+    const { f, qp } = await open();
+    await type(qp, "auth since:2026-12-01 until:2026-12-10");
+    const { next, offered } = await filterVia(f, qp, ["Modified…", choice]);
+    expect(offered[1]).toEqual(["Last 24 hours", "Last 7 days", "Last 30 days", "Any time"]);
+    expect(next.value).toBe(expected);
+  });
+
+  test("Type… → Other… takes an input box value", async () => {
+    const { f, qp } = await open({ fixture: { inputBoxAnswers: ["email"] } });
+    await type(qp, "auth type:pr");
+    const { next } = await filterVia(f, qp, ["Type…", "Other…"]);
+    expect(next.value).toBe("auth type:email");
+  });
+
+  test("Type… → Any type removes the token", async () => {
+    const { f, qp } = await open();
+    await type(qp, "auth t:pr");
+    const { next } = await filterVia(f, qp, ["Type…", "Any type"]);
+    expect(next.value).toBe("auth");
+  });
+
+  test("Clear filters keeps the free text", async () => {
+    const { f, qp } = await open();
+    await type(qp, "auth s:github type:pr since:7d until:2026-12-10 more");
+    const { next } = await filterVia(f, qp, ["Clear filters"]);
+    expect(next.value).toBe("auth more");
+  });
+
+  test("clearing a filter-only query re-opens an empty box that runs nothing", async () => {
+    const { f, qp, calls } = await open();
+    await type(qp, "service:github");
+    const before = calls.length;
+    const { next } = await filterVia(f, qp, ["Clear filters"]);
+    await flush();
+    expect(next.value).toBe("");
+    expect(next.items).toEqual([]);
+    expect(calls.length).toBe(before);
+  });
+
+  test.each([
+    ["the facet pick", [undefined], []],
+    ["the service pick", ["Service…", undefined], []],
+    ["the Other… box", ["Type…", "Other…"], [undefined]],
+  ])("Esc at %s re-opens the search unchanged", async (_label, answers, inputs) => {
+    const { f, qp } = await open({ fixture: { inputBoxAnswers: inputs } });
+    const value = 'auth service:"my svc"  type:pr';
+    await type(qp, value);
+    const { next } = await filterVia(f, qp, answers);
+    expect(next.value).toBe(value);
+  });
+
+  test("the round-trip hide neither records nor closes the preview", async () => {
+    const { f, qp } = await open();
+    await type(qp, "auth");
+    await filterVia(f, qp, ["Clear filters"]);
+    expect(f.preview.closes).toBe(0);
+    expect(f.ctx.globalState.get("nimbus.search.recent")).toBeUndefined();
+  });
+
+  test("a round-trip that finds the Gateway gone closes the preview and says not connected", async () => {
+    const { f, qp } = await open({
+      fixture: {
+        openClient: connectsOnce(
+          makeFakeClient({
+            searchRanked: async () => [GH],
+            connectorListStatus: async () => [],
+          } as never),
+        ),
+      },
+    });
+    await type(qp, "auth");
+    const before = f.quickPicks.length;
+    // The connection drops while the facet picker is up.
+    f.deps.window.showQuickPick = vi.fn(async () => {
+      void cmd(f, "nimbus.reconnect")();
+      return undefined;
+    }) as unknown as typeof f.deps.window.showQuickPick;
+    qp.triggerTitleButton(buttonOf(qp, "filter"));
+    await flush();
+    expect(f.quickPicks.length).toBe(before);
+    expect(f.errorMessages).toContain("Nimbus: not connected to Gateway.");
+    expect(f.preview.closes).toBe(1);
+    teardown(f);
+  });
+
+  test("Save with an empty box says so and stores nothing", async () => {
+    const { f, qp } = await open();
+    qp.triggerTitleButton(buttonOf(qp, "star-empty"));
+    await flush();
+    expect(f.infoMessages).toEqual(["Nimbus: type a search first, then save it."]);
+    expect(f.ctx.globalState.get("nimbus.search.saved")).toBeUndefined();
+    expect(qp.disposed).toBe(false);
+  });
+
+  test("Save stores the query and reports each status", async () => {
+    const { f, qp } = await open();
+    await type(qp, "  auth service:github ");
+    qp.triggerTitleButton(buttonOf(qp, "star-empty"));
+    await flush();
+    qp.triggerTitleButton(buttonOf(qp, "star-empty"));
+    await flush();
+    expect(f.ctx.globalState.get("nimbus.search.saved")).toEqual(["auth service:github"]);
+    expect(f.infoMessages).toEqual([
+      'Nimbus: saved the search "auth service:github".',
+      'Nimbus: "auth service:github" is already saved.',
+    ]);
+    expect(qp.disposed).toBe(false);
+  });
+
+  test("Save at the limit says so", async () => {
+    const { f, qp } = await open();
+    await f.ctx.globalState.update(
+      "nimbus.search.saved",
+      Array.from({ length: 50 }, (_, i) => `q${i}`),
+    );
+    await type(qp, "auth");
+    qp.triggerTitleButton(buttonOf(qp, "star-empty"));
+    await flush();
+    expect(f.infoMessages).toEqual(["Nimbus: 50 saved searches is the limit — remove one first."]);
+  });
+
+  test("a rejected save is logged at warn and the picker carries on", async () => {
+    const { f, qp } = await open();
+    vi.spyOn(f.ctx.globalState, "update").mockRejectedValue(new Error("disk full"));
+    await type(qp, "auth");
+    qp.triggerTitleButton(buttonOf(qp, "star-empty"));
+    await flush();
+    expect(f.outputAppendLines.some((l) => l.includes("[warn]") && l.includes("disk full"))).toBe(
+      true,
+    );
+    expect(f.errorMessages).toEqual([]);
+    expect(qp.disposed).toBe(false);
+    await type(qp, "auth2");
+    expect((qp.items[0] as { pickKind: string }).pickKind).toBe("result");
+  });
+});
+
+describe("recent and saved searches", () => {
+  const HIT = { indexPrimaryKey: "i1", name: "a.ts", service: "github", itemType: "pr", score: 1 };
+  const iconOf = (b: unknown): string | undefined =>
+    ((b as { iconPath?: unknown }).iconPath as ThemeIcon | undefined)?.id;
+  type Row = {
+    pickKind: string;
+    label: string;
+    description?: string;
+    query?: string;
+    buttons?: readonly unknown[];
+  };
+  const rows = (qp: FakeQuickPick): Row[] => qp.items as Row[];
+  const labels = (qp: FakeQuickPick): string[] => rows(qp).map((r) => r.label);
+  const historyRow = (qp: FakeQuickPick, query: string): Row => {
+    const r = rows(qp).find((x) => x.pickKind === "history" && x.query === query);
+    if (r === undefined) throw new Error(`no history row for ${query}`);
+    return r;
+  };
+  const rowButton = (row: Row, icon: string): unknown => {
+    const b = row.buttons?.find((x) => iconOf(x) === icon);
+    if (b === undefined) throw new Error(`no ${icon} button`);
+    return b;
+  };
+
+  async function open(
+    o: {
+      recent?: string[];
+      saved?: string[];
+      debounceMs?: number;
+      fixture?: Parameters<typeof makeFixture>[0];
+      command?: string;
+    } = {},
+  ): Promise<{
+    f: ReturnType<typeof makeFixture>;
+    qp: FakeQuickPick;
+    calls: Array<Record<string, unknown>>;
+  }> {
+    const calls: Array<Record<string, unknown>> = [];
+    const f = makeFixture({
+      searchDebounceMs: o.debounceMs ?? 0,
+      openSource: async () => undefined,
+      openClient: makeFakeClient({
+        searchRanked: async (p: unknown) => {
+          calls.push(p as Record<string, unknown>);
+          return [HIT];
+        },
+      } as never),
+      ...o.fixture,
+    });
+    if (o.recent !== undefined) await f.ctx.globalState.update("nimbus.search.recent", o.recent);
+    if (o.saved !== undefined) await f.ctx.globalState.update("nimbus.search.saved", o.saved);
+    activateWithDeps(f.ctx, f.deps);
+    await waitForConnect();
+    await cmd(f, o.command ?? "nimbus.search")();
+    await flush();
+    const qp = f.quickPicks.at(-1);
+    if (qp === undefined) throw new Error("no quick pick opened");
+    return { f, qp, calls };
+  }
+
+  test("the empty box shows saved, then recent searches not also saved", async () => {
+    const { qp, calls } = await open({
+      saved: ["auth service:github"],
+      recent: ["deploy since:7d", "AUTH SERVICE:GITHUB", "flaky"],
+    });
+    expect(labels(qp)).toEqual([
+      "Saved",
+      "$(star-full) auth service:github",
+      "Recent",
+      "$(history) deploy since:7d",
+      "$(history) flaky",
+    ]);
+    expect(rows(qp).map((r) => r.pickKind)).toEqual([
+      "separator",
+      "history",
+      "separator",
+      "history",
+      "history",
+    ]);
+    expect(
+      rows(qp)
+        .filter((r) => r.pickKind === "separator")
+        .every((r) => (r as { kind?: number }).kind === -1),
+    ).toBe(true);
+    expect(historyRow(qp, "auth service:github").description).toBe("service github");
+    expect(historyRow(qp, "deploy since:7d").description).toBe("last 7 days");
+    expect(historyRow(qp, "flaky").description).toBe("");
+    expect(calls).toEqual([]);
+  });
+
+  test("no history, no rows", async () => {
+    const { qp } = await open();
+    expect(qp.items).toEqual([]);
+  });
+
+  test("only saved: no Recent separator", async () => {
+    const { qp } = await open({ saved: ["auth"] });
+    expect(labels(qp)).toEqual(["Saved", "$(star-full) auth"]);
+  });
+
+  test("typing removes history rows at once", async () => {
+    const { qp } = await open({ recent: ["flaky"], saved: ["auth"], debounceMs: 10_000 });
+    expect(labels(qp)).toContain("Saved");
+    qp.setValueAndFire("a");
+    // The search debounce has not fired; the history rows must already be gone.
+    expect(rows(qp).some((r) => r.pickKind === "history" || r.pickKind === "separator")).toBe(
+      false,
+    );
+    qp.hide();
+  });
+
+  test("emptying the box brings the history rows back", async () => {
+    const { qp } = await open({ recent: ["flaky"] });
+    qp.setValueAndFire("auth");
+    await flush();
+    expect(rows(qp)[0]?.pickKind).toBe("result");
+    qp.setValueAndFire("");
+    await flush();
+    expect(labels(qp)).toEqual(["Recent", "$(history) flaky"]);
+  });
+
+  test("accepting a history row runs it and keeps the picker open", async () => {
+    const { qp, calls } = await open({ recent: ["auth service:github"], debounceMs: 10_000 });
+    qp.accept([historyRow(qp, "auth service:github")]);
+    await flush();
+    expect(qp.value).toBe("auth service:github");
+    expect(calls).toEqual([{ name: "auth", service: "github", limit: expect.any(Number) }]);
+    expect(rows(qp)[0]?.pickKind).toBe("result");
+    expect(qp.disposed).toBe(false);
+    qp.hide();
+  });
+
+  test("accepting a history row clears the rows before the query lands", async () => {
+    const { qp } = await open({ recent: ["auth"], debounceMs: 10_000 });
+    qp.accept([historyRow(qp, "auth")]);
+    // Synchronously: the search is in flight, and no stale history row is left
+    // for a second Enter to pick.
+    expect(qp.items).toEqual([]);
+    await flush();
+    expect(rows(qp)[0]?.pickKind).toBe("result");
+    qp.hide();
+  });
+
+  test("Enter with typed text runs the typed query, never a stale history row", async () => {
+    const { qp, calls } = await open({ recent: ["auth service:github"], debounceMs: 10_000 });
+    // The box holds text, but the history row is still the selection (the
+    // value change has not been seen yet).
+    qp.value = "deploy";
+    qp.accept([historyRow(qp, "auth service:github")]);
+    await flush();
+    expect(qp.value).toBe("deploy");
+    expect(calls).toEqual([{ name: "deploy", limit: expect.any(Number) }]);
+    expect(qp.disposed).toBe(false);
+    qp.hide();
+  });
+
+  test("Enter with typed text runs it at once and cancels the pending debounce", async () => {
+    const { qp, calls } = await open({ recent: ["auth"], debounceMs: 10_000 });
+    const stale = historyRow(qp, "auth");
+    vi.useFakeTimers();
+    try {
+      qp.setValueAndFire("deploy");
+      qp.accept([stale]);
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect(calls).toEqual([{ name: "deploy", limit: expect.any(Number) }]);
+      expect(qp.value).toBe("deploy");
+    } finally {
+      vi.useRealTimers();
+    }
+    qp.hide();
+  });
+
+  test("a saved row's close button removes it from saved and re-renders", async () => {
+    const { f, qp } = await open({ saved: ["auth", "deploy"] });
+    const row = historyRow(qp, "auth");
+    qp.triggerButton(row, rowButton(row, "close"));
+    await flush();
+    expect(f.ctx.globalState.get("nimbus.search.saved")).toEqual(["deploy"]);
+    expect(labels(qp)).toEqual(["Saved", "$(star-full) deploy"]);
+    expect(qp.disposed).toBe(false);
+  });
+
+  test("a recent row's star saves it and its close forgets it", async () => {
+    const { f, qp } = await open({ recent: ["auth", "deploy"] });
+    const auth = historyRow(qp, "auth");
+    qp.triggerButton(auth, rowButton(auth, "star-empty"));
+    await flush();
+    expect(f.ctx.globalState.get("nimbus.search.saved")).toEqual(["auth"]);
+    expect(labels(qp)).toEqual(["Saved", "$(star-full) auth", "Recent", "$(history) deploy"]);
+    const deploy = historyRow(qp, "deploy");
+    qp.triggerButton(deploy, rowButton(deploy, "close"));
+    await flush();
+    expect(f.ctx.globalState.get("nimbus.search.recent")).toEqual(["auth"]);
+    expect(labels(qp)).toEqual(["Saved", "$(star-full) auth"]);
+  });
+
+  test("item buttons dispatch by identity: a lookalike does nothing", async () => {
+    const { f, qp } = await open({ recent: ["auth"] });
+    const row = historyRow(qp, "auth");
+    qp.triggerButton(row, { iconPath: new ThemeIcon("close"), tooltip: "Remove" });
+    await flush();
+    expect(f.ctx.globalState.get("nimbus.search.recent")).toEqual(["auth"]);
+  });
+
+  test("saving a recent row at the limit says so", async () => {
+    const saved = Array.from({ length: 50 }, (_, i) => `q${i}`);
+    const { f, qp } = await open({ recent: ["auth"], saved });
+    const row = historyRow(qp, "auth");
+    qp.triggerButton(row, rowButton(row, "star-empty"));
+    await flush();
+    expect(f.infoMessages).toEqual(["Nimbus: 50 saved searches is the limit — remove one first."]);
+  });
+
+  test("a rejected history update is logged at warn and the picker carries on", async () => {
+    const { f, qp } = await open({ recent: ["auth"] });
+    vi.spyOn(f.ctx.globalState, "update").mockRejectedValue(new Error("disk full"));
+    const row = historyRow(qp, "auth");
+    qp.triggerButton(row, rowButton(row, "close"));
+    await flush();
+    expect(f.outputAppendLines.some((l) => l.includes("[warn]") && l.includes("disk full"))).toBe(
+      true,
+    );
+    expect(qp.disposed).toBe(false);
+  });
+
+  test("accepting a result records the trimmed query", async () => {
+    const { f, qp } = await open();
+    qp.setValueAndFire("  auth service:github ");
+    await flush();
+    qp.accept([rows(qp)[0]]);
+    await flush();
+    expect(f.ctx.globalState.get("nimbus.search.recent")).toEqual(["auth service:github"]);
+  });
+
+  test("a one-character query is not recorded", async () => {
+    const { f, qp } = await open();
+    qp.setValueAndFire(" a ");
+    await flush();
+    qp.accept([rows(qp)[0]]);
+    await flush();
+    expect(f.ctx.globalState.get("nimbus.search.recent")).toBeUndefined();
+  });
+
+  test("accepting a history row records nothing", async () => {
+    const { f, qp } = await open({ saved: ["auth"] });
+    qp.accept([historyRow(qp, "auth")]);
+    await flush();
+    expect(f.ctx.globalState.get("nimbus.search.recent")).toBeUndefined();
+  });
+
+  test("plain mode never records", async () => {
+    const { f, qp } = await open({
+      command: "nimbus.searchSelection",
+      fixture: {
+        activeEditor: { text: "auth flow", selectionText: "auth flow" },
+        searchDebounceMs: 0,
+      },
+    });
+    expect(rows(qp)[0]?.pickKind).toBe("result");
+    qp.accept([rows(qp)[0]]);
+    await flush();
+    expect(f.ctx.globalState.get("nimbus.search.recent")).toBeUndefined();
+  });
+
+  test("the Attach to Ask button records the query", async () => {
+    const { f, qp } = await open();
+    qp.setValueAndFire("auth");
+    await flush();
+    const hit = rows(qp)[0] as Row;
+    qp.triggerButton(hit, hit.buttons?.[0]);
+    await flush();
+    expect(f.ctx.globalState.get("nimbus.search.recent")).toEqual(["auth"]);
+  });
+
+  test("Clear Search History is declared, palette-visible, under Nimbus", () => {
+    const entry = declaredCommands.find((c) => c.command === "nimbus.clearSearchHistory");
+    expect(entry?.title).toBe("Clear Search History");
+    expect(entry?.category).toBe("Nimbus");
+  });
+
+  test("Clear Search History with nothing recent says so", async () => {
+    const { f } = await open({ saved: ["auth"] });
+    await cmd(f, "nimbus.clearSearchHistory")();
+    await flush();
+    expect(f.infoMessages).toEqual(["Nimbus: there are no recent searches to clear."]);
+    expect(f.warnMessages).toEqual([]);
+  });
+
+  test("Clear Search History with every recent search also saved says so", async () => {
+    const { f } = await open({ recent: ["Auth"], saved: ["auth"] });
+    await cmd(f, "nimbus.clearSearchHistory")();
+    await flush();
+    expect(f.infoMessages).toEqual(["Nimbus: there are no recent searches to clear."]);
+    expect(f.warnMessages).toEqual([]);
+  });
+
+  test("Clear Search History confirms, then clears recent and keeps saved", async () => {
+    const { f } = await open({
+      recent: ["deploy", "AUTH", "flaky"],
+      saved: ["auth"],
+      fixture: { warnMessageClicks: ["Clear"], searchDebounceMs: 0 },
+    });
+    await cmd(f, "nimbus.clearSearchHistory")();
+    await flush();
+    // The count matches the Recent rows shown: "AUTH" is listed under Saved.
+    expect(f.deps.window.showWarningMessage).toHaveBeenCalledWith(
+      "Clear 2 recent searches? Saved searches are kept.",
+      { modal: true },
+      "Clear",
+    );
+    expect(f.ctx.globalState.get("nimbus.search.recent")).toEqual([]);
+    expect(f.ctx.globalState.get("nimbus.search.saved")).toEqual(["auth"]);
+  });
+
+  test("dismissing the Clear confirmation keeps everything", async () => {
+    const { f } = await open({
+      recent: ["deploy"],
+      fixture: { warnMessageClicks: [undefined], searchDebounceMs: 0 },
+    });
+    await cmd(f, "nimbus.clearSearchHistory")();
+    await flush();
+    expect(f.ctx.globalState.get("nimbus.search.recent")).toEqual(["deploy"]);
+  });
+});
+
+describe("createSearchPreview", () => {
+  const silentLog = (): Logger => ({
+    error: vi.fn(),
+    warn: vi.fn(),
+    info: vi.fn(),
+    debug: vi.fn(),
+  });
+
+  test("one fixed URI for every item; a plain-text preview tab that keeps focus", async () => {
+    const register = vi.spyOn(vscodeWorkspace, "registerTextDocumentContentProvider");
+    const open = vi.spyOn(vscodeWorkspace, "openTextDocument");
+    const showDoc = vi.spyOn(vscodeWindow, "showTextDocument");
+    try {
+      const ctx = { subscriptions: [] as Array<{ dispose(): void }> };
+      const preview = createSearchPreview(ctx, silentLog());
+      await preview.show("first");
+      await preview.show("second");
+      expect(register).toHaveBeenCalledTimes(1);
+      const uris = open.mock.calls.map((c) => String(c[0]));
+      expect(uris).toHaveLength(2);
+      expect(uris[0]).toBe(uris[1]);
+      expect(uris[0]).toMatch(/^nimbus-search-preview(-\d+)?:\/Search preview\.txt$/);
+      expect(showDoc.mock.calls[0]?.[1]).toEqual({
+        preview: true,
+        preserveFocus: true,
+        viewColumn: ViewColumn.Active,
+      });
+      const provider = register.mock.calls[0]?.[1] as {
+        provideTextDocumentContent(uri: unknown): string;
+      };
+      expect(provider.provideTextDocumentContent(open.mock.calls[0]?.[0])).toBe("second");
+      expect(ctx.subscriptions.length).toBeGreaterThan(0);
+    } finally {
+      register.mockRestore();
+      open.mockRestore();
+      showDoc.mockRestore();
+    }
+  });
+
+  test("an already-visible preview is refreshed in place, not reopened", async () => {
+    const register = vi.spyOn(vscodeWorkspace, "registerTextDocumentContentProvider");
+    const open = vi.spyOn(vscodeWorkspace, "openTextDocument");
+    const showDoc = vi.spyOn(vscodeWindow, "showTextDocument");
+    try {
+      const preview = createSearchPreview({ subscriptions: [] }, silentLog());
+      await preview.show("first");
+      const uri = open.mock.calls[0]?.[0] as { toString(): string };
+      const provider = register.mock.calls[0]?.[1] as {
+        onDidChange(cb: (u: unknown) => void): unknown;
+        provideTextDocumentContent(uri: unknown): string;
+      };
+      const changed: string[] = [];
+      provider.onDidChange((u) => changed.push(String(u)));
+      stubWindow.visibleTextEditors = [{ document: { uri } }];
+      await preview.show("second");
+      expect(showDoc).toHaveBeenCalledTimes(1);
+      expect(changed).toEqual([uri.toString()]);
+      expect(provider.provideTextDocumentContent(uri)).toBe("second");
+    } finally {
+      stubWindow.visibleTextEditors = [];
+      register.mockRestore();
+      open.mockRestore();
+      showDoc.mockRestore();
+    }
+  });
+
+  test("close closes only its own unpinned preview tab", async () => {
+    const open = vi.spyOn(vscodeWorkspace, "openTextDocument");
+    const saved = stubWindow.tabGroups;
+    try {
+      const preview = createSearchPreview({ subscriptions: [] }, silentLog());
+      await preview.show("x");
+      const uri = open.mock.calls[0]?.[0] as Uri;
+      const mine = { input: new TabInputText(uri), isPreview: true, isPinned: false };
+      const kept = { input: new TabInputText(uri), isPreview: false, isPinned: false };
+      const pinned = { input: new TabInputText(uri), isPreview: true, isPinned: true };
+      const other = {
+        input: new TabInputText(Uri.parse("file:///other.txt")),
+        isPreview: true,
+        isPinned: false,
+      };
+      const notText = { input: { uri }, isPreview: true, isPinned: false };
+      const close = vi.fn(async (_t: unknown) => true);
+      stubWindow.tabGroups = {
+        all: [{ tabs: [kept, other] }, { tabs: [pinned, notText, mine] }],
+        close,
+      };
+      await preview.close();
+      expect(close.mock.calls.map((c) => c[0])).toEqual([mine]);
+    } finally {
+      stubWindow.tabGroups = saved;
+      open.mockRestore();
+    }
+  });
+
+  test("with enablePreview off, close also closes its own non-preview tab, never a pinned one", async () => {
+    const open = vi.spyOn(vscodeWorkspace, "openTextDocument");
+    const config = vi.spyOn(vscodeWorkspace, "getConfiguration").mockImplementation(((
+      section: string,
+    ) => ({
+      get: (key: string, dflt?: unknown) =>
+        section === "workbench.editor" && key === "enablePreview" ? false : dflt,
+    })) as never);
+    const saved = stubWindow.tabGroups;
+    try {
+      const preview = createSearchPreview({ subscriptions: [] }, silentLog());
+      await preview.show("x");
+      const uri = open.mock.calls[0]?.[0] as Uri;
+      // VS Code ignores preview:true with enablePreview off: the tab is not a preview.
+      const mine = { input: new TabInputText(uri), isPreview: false, isPinned: false };
+      const pinned = { input: new TabInputText(uri), isPreview: false, isPinned: true };
+      const other = {
+        input: new TabInputText(Uri.parse("file:///other.txt")),
+        isPreview: false,
+        isPinned: false,
+      };
+      const close = vi.fn(async (_t: unknown) => true);
+      stubWindow.tabGroups = { all: [{ tabs: [pinned, other, mine] }], close };
+      await preview.close();
+      expect(close.mock.calls.map((c) => c[0])).toEqual([mine]);
+    } finally {
+      stubWindow.tabGroups = saved;
+      config.mockRestore();
+      open.mockRestore();
+    }
+  });
+
+  test("close swallows a rejecting close, and is a no-op without tabGroups", async () => {
+    const open = vi.spyOn(vscodeWorkspace, "openTextDocument");
+    const saved = stubWindow.tabGroups;
+    try {
+      const log = silentLog();
+      const preview = createSearchPreview({ subscriptions: [] }, log);
+      await preview.show("x");
+      const uri = open.mock.calls[0]?.[0] as Uri;
+      stubWindow.tabGroups = {
+        all: [{ tabs: [{ input: new TabInputText(uri), isPreview: true, isPinned: false }] }],
+        close: async () => {
+          throw new Error("tab gone");
+        },
+      };
+      await expect(preview.close()).resolves.toBeUndefined();
+      expect(log.debug).toHaveBeenCalled();
+      stubWindow.tabGroups = undefined;
+      await expect(preview.close()).resolves.toBeUndefined();
+    } finally {
+      stubWindow.tabGroups = saved;
+      open.mockRestore();
+    }
+  });
+  test("a close during an in-flight show waits for the tab, then closes it", async () => {
+    const opened = deferred<undefined>();
+    const open = vi.spyOn(vscodeWorkspace, "openTextDocument");
+    const showDoc = vi.spyOn(vscodeWindow, "showTextDocument");
+    const saved = stubWindow.tabGroups;
+    try {
+      const close = vi.fn(async (_t: unknown) => true);
+      const tabs: Array<{ input: unknown; isPreview: boolean; isPinned: boolean }> = [];
+      stubWindow.tabGroups = { all: [{ tabs }], close };
+      showDoc.mockImplementation((async () => {
+        await opened.promise;
+        const uri = open.mock.calls[0]?.[0] as Uri;
+        tabs.push({ input: new TabInputText(uri), isPreview: true, isPinned: false });
+        return undefined;
+      }) as never);
+      const preview = createSearchPreview({ subscriptions: [] }, silentLog());
+      const showing = preview.show("x");
+      const closing = preview.close();
+      await flush();
+      expect(close).not.toHaveBeenCalled();
+      opened.resolve(undefined);
+      await showing;
+      await closing;
+      expect(close).toHaveBeenCalledTimes(1);
+    } finally {
+      stubWindow.tabGroups = saved;
+      open.mockRestore();
+      showDoc.mockRestore();
+    }
+  });
+});
+
 describe("quick ask — the question box", () => {
   test.each([
     ["dismissed", undefined],
@@ -6130,7 +7247,11 @@ describe("openers: edges of the virtual documents", () => {
   test("the read-only opener resolves an unknown or malformed URI to an empty document", async () => {
     const spy = vi.spyOn(vscodeWorkspace, "registerTextDocumentContentProvider");
     try {
-      const ctx: ExtensionContextLike = { subscriptions: [], workspaceState: new FakeMemento() };
+      const ctx: ExtensionContextLike = {
+        subscriptions: [],
+        workspaceState: new FakeMemento(),
+        globalState: new FakeMemento(),
+      };
       await createReadonlyJsonOpener(ctx)("a.md", "AAA");
       const provider = spy.mock.calls[0]?.[1] as {
         provideTextDocumentContent(uri: { path: string }): string;
@@ -6146,7 +7267,11 @@ describe("openers: edges of the virtual documents", () => {
   test("the diff opener keeps the newest ten diffs and forgets older ones", async () => {
     const spy = vi.spyOn(vscodeWorkspace, "registerTextDocumentContentProvider");
     try {
-      const ctx: ExtensionContextLike = { subscriptions: [], workspaceState: new FakeMemento() };
+      const ctx: ExtensionContextLike = {
+        subscriptions: [],
+        workspaceState: new FakeMemento(),
+        globalState: new FakeMemento(),
+      };
       const openDiff = createDiffOpener(ctx);
       for (let i = 1; i <= 11; i += 1) {
         await openDiff({ title: "T", left: `L${i}`, right: `R${i}`, fileName: "a.ts" });
@@ -7720,7 +8845,12 @@ describe("faster attaching: mentions, suggestion, drop", () => {
   });
 
   test("attach picker picks the same file twice: one chip", async () => {
-    const pick = { label: "$(file) src/a.ts", kind: "file" as const, path: "src/a.ts", fsPath: A };
+    const pick = {
+      label: "$(file) src/a.ts",
+      pickKind: "file" as const,
+      path: "src/a.ts",
+      fsPath: A,
+    };
     const { f } = await setup({ quickPickAnswers: [pick, pick] });
     await cmd(f, "nimbus.attachContext")();
     await cmd(f, "nimbus.attachContext")();
@@ -7841,7 +8971,12 @@ describe("faster attaching: mentions, suggestion, drop", () => {
   });
 
   test("attach picker: an unresolvable file says it could not be found", async () => {
-    const pick = { label: "$(file) src/a.ts", kind: "file" as const, path: "src/a.ts", fsPath: A };
+    const pick = {
+      label: "$(file) src/a.ts",
+      pickKind: "file" as const,
+      path: "src/a.ts",
+      fsPath: A,
+    };
     const { f } = await setup({ quickPickAnswers: [pick], realpaths: { [A]: undefined } });
     await cmd(f, "nimbus.attachContext")();
     expect(f.warnMessages).toContain('Nimbus: "src/a.ts" could not be found and was not attached.');
@@ -7889,7 +9024,7 @@ describe("faster attaching: mentions, suggestion, drop", () => {
       const { f, fire } = await setup({
         activeEditor: { text: "", fileName: A },
         quickPickAnswers: [
-          { label: "$(file) src/a.ts", kind: "file", path: "src/a.ts", fsPath: A },
+          { label: "$(file) src/a.ts", pickKind: "file", path: "src/a.ts", fsPath: A },
         ],
       });
       await run(f, fire);
@@ -7949,7 +9084,7 @@ describe("faster attaching: mentions, suggestion, drop", () => {
     const indexSetup = (name: string) => {
       const answer = {
         label: `$(database) ${name}`,
-        kind: "index" as const,
+        pickKind: "index" as const,
         item: { ...INDEX_ITEM, name } as IndexItem,
         snippet: "Quarterly numbers.",
       };
