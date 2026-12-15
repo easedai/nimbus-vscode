@@ -43,8 +43,44 @@ export function oneLine(text: string): string {
   return text.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]+/gu, " ").trim();
 }
 
-/** The first `max` characters of `text`, and whether anything was cut. */
+/**
+ * At most the first `max` UTF-16 code units of `text`, and whether anything was
+ * cut. A cut never splits a surrogate pair: it backs off one unit instead.
+ */
 export function clampText(text: string, max: number): { text: string; clamped: boolean } {
   if (text.length <= max) return { text, clamped: false };
-  return { text: text.slice(0, max), clamped: true };
+  const last = text.charCodeAt(max - 1);
+  const end = last >= 0xd800 && last <= 0xdbff ? max - 1 : max;
+  return { text: text.slice(0, end), clamped: true };
+}
+
+/**
+ * `[text](href)` with every `(` and `)` in the accepted href written `%28` /
+ * `%29` (a lone `)` closes the link early, an unbalanced `(` leaves it open);
+ * `text` alone when `url` is null or `safeUrl` rejects it.
+ */
+export function mdLink(
+  text: string,
+  url: string | null,
+  safeUrl: (u: string) => string | undefined,
+): string {
+  const safe = url === null ? undefined : safeUrl(url);
+  return safe === undefined
+    ? text
+    : `[${text}](${safe.replace(/\(/g, "%28").replace(/\)/g, "%29")})`;
+}
+
+/**
+ * Gateway prose on one line: `oneLine`, clamped to `max`, then escaped, with `…`
+ * when cut. Clamping before escaping keeps a cut from splitting an escape pair.
+ */
+export function proseLine(s: string, max: number): string {
+  const { text, clamped } = clampText(oneLine(s), max);
+  return `${escapeInline(text)}${clamped ? "…" : ""}`;
+}
+
+/** `oneLine(s)` clamped to `max`, with `…` when cut; no escaping. */
+export function plainLine(s: string, max: number): string {
+  const { text, clamped } = clampText(oneLine(s), max);
+  return `${text}${clamped ? "…" : ""}`;
 }
