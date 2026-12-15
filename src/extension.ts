@@ -23,6 +23,7 @@ import { createDeclaredServices, openDeployCheck } from "./branch/deploy-check-c
 import { isFileDirty } from "./branch/dirty.js";
 import { createHandledStore, type HandledMarks, markOf, prKeyOf } from "./branch/handled.js";
 import { createBuildNotifier } from "./branch/notify.js";
+import { runPreReview } from "./branch/prereview-commands.js";
 import { createStepPresenter, registerBranchHover } from "./branch/real-branch.js";
 import { chooseRemote, type ForgeRepo, parseRemote } from "./branch/remote.js";
 import { createReviewCommands } from "./branch/review-commands.js";
@@ -108,6 +109,8 @@ import { createModalSurface } from "./hitl/hitl-modal.js";
 import { createHitlRouter, type HitlDecision } from "./hitl/hitl-router.js";
 import { createToastSurface } from "./hitl/hitl-toast.js";
 import { createTypedConfirmSurface } from "./hitl/hitl-typed.js";
+import { showIacDrift } from "./iac/commands.js";
+import { createIacDriftCache } from "./iac/drift-cache.js";
 import type { LmToolsDeps } from "./lm-tools/lm-tools.js";
 import { registerNimbusLmTools } from "./lm-tools/real-lm-tools.js";
 import { createLogger, errMsg, type Logger } from "./logging.js";
@@ -135,6 +138,7 @@ import { filePresetsFor, type QuickAskPreset, resolvePresets } from "./quick-ask
 import { consumeQuickAskStream, type StreamWriter } from "./quick-ask-stream.js";
 import { createStreamDocs } from "./real-stream-doc.js";
 import { createOpenReference } from "./reference-commands.js";
+import { createUnsupportedLatch } from "./rpc-errors.js";
 import { createScmCommands } from "./scm/commands.js";
 import { resolveContained } from "./scm/contain-path.js";
 import { isSecretPath } from "./scm/diff.js";
@@ -1221,6 +1225,9 @@ export function activateWithDeps(
   // Assigned once the service caches exist, further down; the state listener
   // below runs only after activation has finished, so it never sees the no-op.
   let dropServiceCaches: () => void = () => undefined;
+  // Methods this Gateway turned out not to serve (pre-review today); a new
+  // connection may be a different Gateway, so it is cleared beside the caches.
+  const unsupportedLatch = createUnsupportedLatch();
 
   let hitlSubscription: DisposableLike | undefined;
   let connectorConfigSubscription: DisposableLike | undefined;
@@ -1464,11 +1471,21 @@ export function activateWithDeps(
   // Your branch's Deploy check group, from the catalog; its last-known lists
   // are dropped with the caches so a new Gateway never shows the old one's.
   const declaredServices = createDeclaredServices({ catalog: catalogCache });
+  // The latest Terraform drift check, read through the raw client (it reaches
+  // no model). Its latch key is cleared with the others on reconnect.
+  const iacDriftCache = createIacDriftCache({
+    client: () => nimbus(),
+    now: () => Date.now(),
+    log,
+    latch: unsupportedLatch,
+  });
   dropServiceCaches = (): void => {
+    iacDriftCache.clear();
     catalogCache.clear();
     deployCheckCache.clear();
     flagsCache.clear();
     declaredServices.clear();
+    unsupportedLatch.clear();
   };
 
   // Your branch. Every read is the LOCAL index (items.resolve, items.reviews,
@@ -1822,6 +1839,7 @@ export function activateWithDeps(
     contextEnabled: () => settings.contextEnabled(),
     connectorHealth: () => connectorHealth,
     branch: () => branchRowInput(branchWatcher.current(), (prKey) => handledStore.marks(prKey)),
+    iac: iacDriftCache,
     services: {
       catalog: catalogCache,
       deploy: deployCheckCache,
@@ -2459,6 +2477,40 @@ export function activateWithDeps(
       branchSyncInFlight = false;
     }
   });
+
+  // The tree item VS Code passes from the row's action is dropped: the target
+  // is read from the watcher, never from a row.
+  register("nimbus.preReview", () =>
+    runPreReview({
+      client: () => nimbus(),
+      watcher: branchWatcher,
+      latch: unsupportedLatch,
+      withProgress: (title, body) =>
+        Promise.resolve(
+          deps.window.withProgress({ location: PROGRESS_LOCATION_NOTIFICATION, title }, () =>
+            body(),
+          ),
+        ),
+      open: openReadonlyJson,
+      info: (m, ...items) => deps.window.showInformationMessage(m, {}, ...items),
+      error: (m, ...items) => deps.window.showErrorMessage(m, {}, ...items),
+      syncNow: async () => {
+        await deps.commands.executeCommand("nimbus.branch.syncNow");
+      },
+      now: () => Date.now(),
+      safeUrl: safeExternalUrl,
+    }),
+  );
+
+  register("nimbus.showIacDrift", () =>
+    showIacDrift({
+      cache: iacDriftCache,
+      open: openReadonlyJson,
+      error: (m, ...items) => deps.window.showErrorMessage(m, {}, ...items),
+      recollect: () => contextView?.recollect(),
+      now: () => Date.now(),
+    }),
+  );
 
   register("nimbus.ask", async () => {
     const input = await deps.window.showInputBox({ prompt: "Ask Nimbus" });

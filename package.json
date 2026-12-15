@@ -508,6 +508,18 @@
         "icon": "$(sync)"
       },
       {
+        "command": "nimbus.preReview",
+        "title": "Pre-review Your Branch's Pull Request",
+        "category": "Nimbus",
+        "icon": "$(checklist)"
+      },
+      {
+        "command": "nimbus.showIacDrift",
+        "title": "Show IaC Drift",
+        "category": "Nimbus",
+        "icon": "$(cloud)"
+      },
+      {
         "command": "nimbus.refreshBranch",
         "title": "Refresh Your Branch",
         "category": "Nimbus",
@@ -1057,6 +1069,16 @@
         }
       ],
       "view/item/context": [
+        {
+          "command": "nimbus.preReview",
+          "when": "view == nimbus.branchView && viewItem == nimbus.branch.pr",
+          "group": "inline"
+        },
+        {
+          "command": "nimbus.preReview",
+          "when": "view == nimbus.branchView && viewItem == nimbus.branch.pr",
+          "group": "navigation"
+        },
         {
           "command": "nimbus.pinSession",
           "when": "view == nimbus.sessionsView && viewItem == nimbusSession",
