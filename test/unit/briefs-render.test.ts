@@ -2,6 +2,7 @@ import type {
   ChangelogBrief,
   ConflictBrief,
   DecisionsBrief,
+  GapNote,
   GhostBrief,
   GlossaryBrief,
   HuddleBrief,
@@ -13,6 +14,8 @@ import type {
 import { describe, expect, test } from "vitest";
 
 import {
+  FLAG_NOTE,
+  gapNotes,
   gapsFooter,
   renderChangelog,
   renderConflicts,
@@ -24,6 +27,7 @@ import {
   renderOwnership,
   renderPreflight,
   renderWhy,
+  withoutFlagAdvice,
 } from "../../src/briefs/render.js";
 
 // Typed rather than `as const`: AgentBriefBase.gaps is a mutable GapNote[], and
@@ -905,5 +909,63 @@ describe("renderGlossary", () => {
     );
     expect(out).toContain("glossary is empty");
     expect(out).toContain("glossary pass has not run");
+  });
+});
+
+describe("withoutFlagAdvice", () => {
+  const gap = (detail: string, remediation?: string): GapNote => ({
+    category: "empty_index",
+    detail,
+    ...(remediation === undefined ? {} : { remediation }),
+  });
+
+  test("replaces the first flag gap, drops the rest, logs every original in order", () => {
+    const r = withoutFlagAdvice([
+      gap("No match for the person", "Pass --person <id>"),
+      gap("ok", "Use --team\nplatform"),
+      gap("Scope is wide --service x"),
+    ]);
+    expect(r.gaps).toEqual([{ category: "empty_index", detail: FLAG_NOTE }]);
+    expect(r.redacted).toEqual([
+      "No match for the person (Pass --person <id>)",
+      "ok (Use --team platform)",
+      "Scope is wide --service x",
+    ]);
+  });
+
+  test("matches the flag as plain text, so --person_id counts", () => {
+    expect(withoutFlagAdvice([gap("pass --person_id")]).redacted).toEqual(["pass --person_id"]);
+  });
+
+  test.each(["pass --person=x", "use --team", "--service, then"])("matches %j", (d) => {
+    expect(withoutFlagAdvice([gap(d)]).redacted).toEqual([d]);
+  });
+
+  test.each(["set --persona to taste", "--teamwork matters", "the --services list"])(
+    "a longer option name is not a flag: %j",
+    (d) => {
+      const r = withoutFlagAdvice([gap(d)]);
+      expect(r.redacted).toEqual([]);
+      expect(r.gaps).toEqual([gap(d)]);
+    },
+  );
+
+  test("keeps a gap that names a nimbus command, in place", () => {
+    const keep = gap("Index is thin", "Run nimbus people list");
+    const r = withoutFlagAdvice([gap("x --person"), keep]);
+    expect(r.gaps).toEqual([{ category: "empty_index", detail: FLAG_NOTE }, keep]);
+    expect(r.redacted).toEqual(["x --person"]);
+  });
+});
+
+describe("gapNotes", () => {
+  test("keeps only gaps with a string detail and a string or absent remediation", () => {
+    const ok = { category: "x", detail: "a" };
+    const withRem = { category: "x", detail: "b", remediation: "r" };
+    expect(
+      gapNotes([null, 3, { detail: 1 }, { detail: "c", remediation: 4 }, ok, withRem]),
+    ).toEqual([ok, withRem]);
+    expect(gapNotes("nope")).toEqual([]);
+    expect(gapNotes(undefined)).toEqual([]);
   });
 });
