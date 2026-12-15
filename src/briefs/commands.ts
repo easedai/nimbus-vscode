@@ -1,4 +1,4 @@
-import type { ServiceView } from "@nimbus-dev/client";
+import type { OwnershipBrief, ServiceView } from "@nimbus-dev/client";
 import { parseServiceArg, type ServiceArg, type TermArg } from "../context/protocol.js";
 import { type GatedBriefs, isEgressCancelled } from "../egress/gated-client.js";
 import type { EgressMeta } from "../egress/preflight.js";
@@ -55,6 +55,17 @@ export interface BriefCommandDeps {
    * or the catalog is empty — the picker then offers only *All services*.
    */
   services(): Promise<{ repo: readonly ServiceView[]; all: readonly ServiceView[] } | undefined>;
+  /**
+   * Called once with the brief after a *Who owns this?* has rendered and opened,
+   * never on cancel, error or a failed open. A throw is logged and ignored.
+   */
+  onOwnership?(brief: OwnershipBrief): void;
+  /**
+   * The live connection, compared by identity only; undefined when
+   * disconnected. `onOwnership` is skipped when it changed since the send,
+   * since a reconnect clears what the owners would be written into.
+   */
+  connection(): unknown;
   /** The word under the cursor of the active editor, to prefill the glossary prompt. */
   wordAtCursor(): string | undefined;
   /** Injected so relative times in rendered briefs stay deterministic in tests. */
@@ -448,15 +459,38 @@ export function createBriefCommands(deps: BriefCommandDeps): BriefCommands {
       const fileName = editor.document.fileName;
       // Resolved once, before the send, so a Retry sends the same path.
       const path = (await deps.repoRelative(fileName)) ?? toRelativeRef(fileName, deps.roots());
-      const brief = await contain("ownership", async () =>
-        connected()?.ownership(
+      // Captured at each send, so a Retry on a new connection is compared with that one.
+      let sentOn: unknown;
+      const brief = await contain("ownership", async () => {
+        sentOn = deps.connection();
+        return connected()?.ownership(
           { path },
           meta("ownership", { ref: path, line: 0 }),
           "Nimbus: finding who owns this…",
-        ),
-      );
+        );
+      });
       if (brief === undefined) return;
-      await afterSend("ownership", () => show("ownership", renderOwnership(brief)));
+      let opened = false;
+      await afterSend("ownership", async () => {
+        await show("ownership", renderOwnership(brief));
+        opened = true;
+      });
+      if (!opened) return;
+      // The owners belong to the Gateway that named them: a reconnect while
+      // the tab opened has cleared the registry, so they are not written back.
+      if (deps.connection() !== sentOn) {
+        deps.log.debug(
+          "nimbus.brief.ownership: connection changed since the send; owners not kept",
+        );
+        return;
+      }
+      // After the tab is open and outside contain(): a throw here must not offer
+      // Retry or raise a notification. The error text is not logged.
+      try {
+        deps.onOwnership?.(brief);
+      } catch {
+        deps.log.debug("nimbus.brief.ownership: onOwnership threw; ignored");
+      }
     },
 
     huddle: async () => {
