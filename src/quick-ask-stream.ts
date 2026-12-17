@@ -37,6 +37,64 @@ export interface QuickAskStreamDeps {
 const STOPPED = "\n\n— stopped —";
 const errorLine = (message: string): string => `\n\n— error: ${message} —`;
 
+interface StreamState {
+  streamed: string;
+  waiting: boolean;
+}
+
+async function handleTokenEvent(
+  text: string,
+  state: StreamState,
+  deps: QuickAskStreamDeps,
+): Promise<void> {
+  if (state.waiting) {
+    state.waiting = false;
+    deps.onHitlCleared?.();
+  }
+  state.streamed += text;
+  if (deps.writer.isOpen()) deps.writer.append(text);
+  else await deps.writer.open(text);
+}
+
+async function handleDoneEvent(
+  rawReply: string,
+  state: StreamState,
+  deps: QuickAskStreamDeps,
+  stopped: () => QuickAskStreamOutcome,
+): Promise<QuickAskStreamOutcome> {
+  const reply = (rawReply.trim().length > 0 ? rawReply : state.streamed).trim();
+  if (reply.length > 0 && !deps.writer.isOpen()) {
+    await deps.writer.open(reply);
+    // Cancel can land while the tab opens; it still wins over `done`.
+    if (deps.cancelled()) return stopped();
+  }
+  return { outcome: "done", reply };
+}
+
+async function handleStreamEvent(
+  ev: StreamEvent,
+  state: StreamState,
+  deps: QuickAskStreamDeps,
+  stopped: () => QuickAskStreamOutcome,
+): Promise<QuickAskStreamOutcome | undefined> {
+  switch (ev.type) {
+    case "token":
+      await handleTokenEvent(ev.text, state, deps);
+      return undefined;
+    case "hitlBatch":
+      state.waiting = true;
+      deps.onHitl();
+      return undefined;
+    case "subTaskProgress":
+      return undefined;
+    case "done":
+      return handleDoneEvent(ev.reply, state, deps, stopped);
+    case "error":
+      if (deps.writer.isOpen()) deps.writer.append(errorLine(ev.message));
+      return { outcome: "error", code: ev.code, message: ev.message };
+  }
+}
+
 /**
  * Reads `handle` to its end. The tab opens on the first token (or, for a reply
  * that arrives whole, at `done`); a stop or an error is appended only to a tab
@@ -47,8 +105,7 @@ export async function consumeQuickAskStream(
   deps: QuickAskStreamDeps,
 ): Promise<QuickAskStreamOutcome> {
   const { writer } = deps;
-  let streamed = "";
-  let waiting = false;
+  const state: StreamState = { streamed: "", waiting: false };
   const stopped = (): QuickAskStreamOutcome => {
     if (writer.isOpen()) writer.append(STOPPED);
     return { outcome: "cancelled" };
@@ -58,35 +115,8 @@ export async function consumeQuickAskStream(
       // Checked before each event: once Cancel is pressed, a token or a `done`
       // that was already queued must change nothing — above all, open no diff.
       if (deps.cancelled()) return stopped();
-      switch (ev.type) {
-        case "token":
-          if (waiting) {
-            waiting = false;
-            deps.onHitlCleared?.();
-          }
-          streamed += ev.text;
-          if (writer.isOpen()) writer.append(ev.text);
-          else await writer.open(ev.text);
-          break;
-        case "hitlBatch":
-          waiting = true;
-          deps.onHitl();
-          break;
-        case "subTaskProgress":
-          break;
-        case "done": {
-          const reply = (ev.reply.trim().length > 0 ? ev.reply : streamed).trim();
-          if (reply.length > 0 && !writer.isOpen()) {
-            await writer.open(reply);
-            // Cancel can land while the tab opens; it still wins over `done`.
-            if (deps.cancelled()) return stopped();
-          }
-          return { outcome: "done", reply };
-        }
-        case "error":
-          if (writer.isOpen()) writer.append(errorLine(ev.message));
-          return { outcome: "error", code: ev.code, message: ev.message };
-      }
+      const outcome = await handleStreamEvent(ev, state, deps, stopped);
+      if (outcome !== undefined) return outcome;
     }
     // An aborted stream ends its iterator without yielding anything more.
     if (deps.cancelled()) return stopped();

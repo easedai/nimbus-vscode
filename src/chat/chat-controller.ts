@@ -88,6 +88,20 @@ function buildSubTaskMessage(ev: {
   return { type: "subTask", subTaskId: ev.subTaskId, status: ev.status };
 }
 
+async function persistSessionId(
+  sessionStore: ChatControllerDeps["sessionStore"],
+  sessionId: string,
+  log: ChatControllerDeps["log"],
+): Promise<void> {
+  // Runs synchronously up to `await`, so sessionStore.set() is issued in the
+  // same tick as start(), and catches both synchronous throws and rejections.
+  try {
+    await sessionStore.set(sessionId);
+  } catch (e) {
+    log.warn(`ask: couldn't store the session id: ${errMsg(e)}`);
+  }
+}
+
 export function createChatController(deps: ChatControllerDeps): ChatController {
   let active: AskStreamHandle | undefined;
   // Bumped whenever the display intent changes (start / resume / newConversation
@@ -334,13 +348,7 @@ export function createChatController(deps: ChatControllerDeps): ChatController {
       // newConversation()/resume() is issued after it and wins. A failed write
       // costs only the session link, so it is logged, not shown.
       if (stored === undefined) {
-        const warn = (e: unknown): void => {
-          deps.log.warn(`ask: couldn't store the session id: ${errMsg(e)}`);
-        };
-        // A store that throws rather than rejects must not skip the try below,
-        // which is what releases `active`: the executor runs synchronously, and
-        // a throw in it becomes this promise's rejection.
-        new Promise<unknown>((resolve) => resolve(deps.sessionStore.set(sessionId))).catch(warn);
+        void persistSessionId(deps.sessionStore, sessionId, deps.log);
       }
       post({ type: "userMessage", text: input });
       try {
